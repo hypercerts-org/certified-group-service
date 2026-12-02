@@ -7,24 +7,27 @@ npm install @hypercerts-org/certified-group-service @atproto/lex
 ```
 
 ```ts
-import { Client } from '@atproto/lex'
+import { Client, type l } from '@atproto/lex'
 import { app, com } from '@hypercerts-org/certified-group-service'
 
 const cgs = new Client('https://groups.certified.app')
 
-const { token: serviceAuthToken } = await pdsClient.call(com.atproto.server.getServiceAuth, {
-  aud: 'did:web:groups.certified.app',
-  lxm: app.certified.groups.membership.list.main.nsid,
-})
+// A service-auth token works once, for the one method named in `lxm`.
+// Mint a new one from the user's PDS for every CGS call.
+async function auth(lxm: l.NsidString) {
+  const { token } = await pdsClient.call(com.atproto.server.getServiceAuth, {
+    aud: 'did:web:groups.certified.app',
+    lxm,
+  })
+  return { headers: { authorization: `Bearer ${token}` } }
+}
 
-const { groups } = await cgs.call(
-  app.certified.groups.membership.list,
-  { limit: 100 },
-  { headers: { authorization: `Bearer ${serviceAuthToken}` } },
-)
+const list = app.certified.groups.membership.list
+const { groups } = await cgs.call(list, { limit: 100 }, await auth(list.main.nsid))
 
+const putRecord = app.certified.group.repo.putRecord
 const { uri, cid } = await cgs.call(
-  app.certified.group.repo.putRecord,
+  putRecord,
   {
     repo: groupDid,
     collection: 'app.certified.actor.profile',
@@ -32,7 +35,7 @@ const { uri, cid } = await cgs.call(
     record,
     swapRecord: currentCid,
   },
-  { headers: { authorization: `Bearer ${serviceAuthToken}` } },
+  await auth(putRecord.main.nsid),
 )
 
 type GroupMembership = app.certified.groups.membership.list.GroupMembership
