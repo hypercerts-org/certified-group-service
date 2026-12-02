@@ -179,3 +179,30 @@ CGS runs anywhere you can run a Docker container with persistent storage. Key co
 ### What rotation does not cover
 
 Rotation does not help if an attacker had both the old key and a copy of the data: they could already decrypt the credentials. In that case also revoke and re-issue each group's app password and replace any stored recovery key in the DID's PLC rotation keys. That is not part of this procedure.
+
+## Membership badge takeover
+
+Before a group's first membership award write, the service lists the award records already in the group's repo and takes over the ones an earlier registration of the same account left behind (see [Membership badges](api-reference.md#membership-badges)). The listing is bounded: at most 10,000 award records of any kind, 500 requests, 60 seconds, and 4 MiB of kept data. If it fails or breaks a bound, the service writes no awards for that group, logs a warning and tries again later, after a minute, doubling up to an hour:
+
+```
+membership badge: gave up reading the group's existing award records; awards left pending
+```
+
+The log entry carries `groupDid`, `reason` (for example `more than 10000 award records in the repo`) and `retryInMs`. A failed request is logged as `could not read existing award records` with the error, and backs off the same way.
+
+Most of the time this is a slow or misbehaving PDS and resolves itself. If a group really does have more award records than the bound (endorsements count too), the takeover will never finish and the group gets no membership awards. You can then mark its takeover as done. **The service then never takes over the old records:** old open awards stay open as they are, and current members, the owner included, get new awards next to them. Do this only for a group whose old membership awards you have checked, or whose account controller has removed them.
+
+The flag lives in the group's own SQLite file, `<DATA_DIR>/<sha256 of the group DID>.sqlite`. From inside the container (the image has no `sqlite3` CLI):
+
+```bash
+cd /app && node -e "
+const did = process.argv[1]
+const file = '/app/data/' + require('crypto').createHash('sha256').update(did).digest('hex') + '.sqlite'
+const db = require('better-sqlite3')(file, { fileMustExist: true })
+db.pragma('busy_timeout = 5000')
+db.prepare('INSERT INTO group_settings (id, membership_awards_adopted) VALUES (1, 1) ON CONFLICT(id) DO UPDATE SET membership_awards_adopted = 1').run()
+console.log(did, db.prepare('SELECT membership_awards_adopted FROM group_settings').get())
+" did:plc:example
+```
+
+Adjust the path if `DATA_DIR` is not `/app/data`. It is safe while the service runs. The next membership change for the group writes its pending awards, as does an admin calling `app.certified.group.settings.set` with `public` or `memberChoice`, or the next restart.

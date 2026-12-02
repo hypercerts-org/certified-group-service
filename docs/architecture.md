@@ -385,7 +385,10 @@ all queued badge work has settled — tests use it to observe the repo after a
 request. The flush re-reads each row immediately before writing it, so a row
 changed or erased since the flush started is written as it is now; and a write
 that succeeds while the row changed underneath records the revision it wrote,
-not the current one, so the newer change is still flushed.
+not the current one, so the newer change is still flushed. A flush starts no
+new write once `flushBudgetMs` (60 s) has passed; if rows are left it schedules
+a fresh flush at the back of the queue, so other work queued for the group in
+the meantime (a destroy, the boot retry) gets its turn.
 
 **Failures leave rows pending; they never fail the request.** Errors are logged
 (`membership badge: ...`), never thrown. Each PDS call is aborted after
@@ -395,9 +398,12 @@ that says the PDS is unavailable — a timeout, a transport error, a 5xx, 429 or
 is logged and the flush moves on. Pending rows are picked up by the group's next
 flush: the next membership change, `settings.set`, or the retry the service
 runs once at startup (`retryPendingMembershipAwards`, one group at a time, only
-groups with pending rows, in the background after `listen`; each group bounded
-by `bootRetryGroupBudgetMs`, so one slow or hostile PDS cannot hold up the
-rest). That retry is not a backfill: it opens no rows.
+groups with pending rows, in the background after `listen`). Each group gets
+`bootRetryGroupBudgetMs` from when the pass reaches it, waiting for its queue
+included (`runOnQueueBefore`): a group whose queue is still busy at the limit
+is left to a flush queued behind the work keeping it busy, which the pass does
+not wait for, and a flush that started is cut at the limit. So one slow or hostile PDS delays the rest of the
+pass by at most that budget. That retry is not a backfill: it opens no rows.
 
 **Writes swap on the last CID.** Every award and definition write passes `swapRecord` with the CID the service expects at the key (for an award, the one it last wrote, `membership_awards.cid`; `null` for a first write). A call abandoned at its timeout can still commit on
 the PDS later; the swap makes that late write fail instead of undoing a newer
@@ -441,29 +447,43 @@ member becomes that member's row (replacing an unpublished row opened at
 registration), other open awards are ended, ended ones are tracked as they are.
 A record with a `group_record_authors` row was written by a member through the
 repo endpoints (the service never writes one for its own records): it is
-tracked as an erased row, so the flush deletes it and its authorship row.
+tracked as an erased row, so the flush deletes it and its authorship row. So
+is every record of a DID that already has erased rows: an `eraseHistory` made
+before the takeover could run covers the records it then finds.
 `membership_awards_adopted` makes this a one-time step. Until the listing has
 succeeded no award is written, so the owner cannot end up with two open awards.
 
 The group's PDS may be hostile (`group.import` accepts any https PDS), so the
-listing is bounded: pages are filtered as they arrive and only validated fields
-kept; `adoptMaxPages`, `adoptBudgetMs`, a page no larger than requested and a
-cursor that never repeats. Breaking a bound fails the takeover
-(`AdoptionLimitError`): rows stay pending and the group is not listed again
-for `adoptBackoffMs`, doubling to `adoptBackoffMaxMs`. `PdsAgentPool` also caps
-every response from a group's PDS at `MAX_PDS_RESPONSE_BYTES` (4 MiB,
-`sizeLimitedFetch`).
+listing is bounded. Pages are filtered as they arrive, and of each membership
+award only short validated strings are kept — the note is reduced to the role
+it names — so a record costs a few hundred bytes whatever the PDS sends. The
+bounds: `adoptMaxPages` requests, `adoptMaxListed` records listed (any award,
+endorsements included), `adoptMaxRetainedBytes` of kept data, `adoptBudgetMs`,
+a page no larger than requested and a cursor that never repeats. A page refused
+for exceeding `MAX_PDS_RESPONSE_BYTES` (4 MiB, which `PdsAgentPool` applies to
+every response from a group's PDS via `sizeLimitedFetch`) is requested again
+with half the `limit`, down to 1. Breaking a bound fails the takeover
+(`AdoptionLimitError`), and so does any failed request: rows stay pending and
+the group is not listed again for `adoptBackoffMs`, doubling to
+`adoptBackoffMaxMs`. A group that legitimately has more award records than the
+bounds can be marked adopted by an operator; see
+[Membership badge takeover](deployment.md#membership-badge-takeover).
 
 **Destroy.** `endMembershipAwardsForDestroy` first marks the group retiring
 (no new flush or sync is scheduled, and a queued flush publishes nothing new),
 then queues a job that ends every published open row and flushes them. The
 `destroyBudgetMs` deadline starts at the call: if the queue has not reached the
 job by then it is cancelled, and every PDS call in it is cut to the time left.
-It returns a teardown: `commit()` after the global transaction retires the
-group (queued badge work is dropped), `abort()` if the transaction failed
-reopens the rows it ended (same `valid_until`, member still present, no other
-open row) and resumes work. `initMembershipBadges` at the next registration
-un-retires the group.
+A group whose takeover has not run is left alone: it has published nothing, and
+running the takeover now would rewrite the old records it adopts. It returns a
+teardown: `commit()` after the global transaction retires the group (queued
+badge work is dropped), `abort()` if the transaction failed. `abort()` reopens
+each row it ended, in batches of 500, with the member's current role — unless
+the row changed since, the member left, or the member left and came back (their
+`added_at` differs: the new membership has its own row). A row a membership
+change opened meanwhile for a member whose award is reopened was never
+published (nothing new is while retiring) and is deleted. Then work resumes.
+`initMembershipBadges` at the next registration un-retires the group.
 
 **Reserved records.** `repo.createRecord` / `putRecord` / `deleteRecord` call
 `assertNotReservedBadgeRecord` after the RBAC check: the definition key, any
