@@ -36,6 +36,7 @@ import {
   flushMembershipAwards,
   getMembershipVisibility,
   membershipBadgeDefinitionUri,
+  membershipBadgeWorkIdle,
   setMembershipVisibility,
   syncMembershipAwards,
   updateMembershipAwards,
@@ -96,14 +97,23 @@ describe('membership badges', () => {
       adminSetOwnerHandler(server, appCtx)
     })
 
+  /** Await a request, then the background badge writes it scheduled. */
+  const settled = async <T>(req: PromiseLike<T>): Promise<T> => {
+    const res = await req
+    await membershipBadgeWorkIdle()
+    return res
+  }
   const add = (by: string, memberDid: string, role = 'member') =>
-    request(app(by)).post(`/xrpc/${ADD}`).send({ memberDid, role })
+    settled(request(app(by)).post(`/xrpc/${ADD}`).send({ memberDid, role }))
   const remove = (by: string, memberDid: string, eraseHistory?: boolean) =>
-    request(app(by))
-      .post(`/xrpc/${REMOVE}`)
-      .send({ memberDid, ...(eraseHistory !== undefined ? { eraseHistory } : {}) })
+    settled(
+      request(app(by))
+        .post(`/xrpc/${REMOVE}`)
+        .send({ memberDid, ...(eraseHistory !== undefined ? { eraseHistory } : {}) }),
+    )
   const setRole = (by: string, memberDid: string, role: string) =>
-    request(app(by)).post(`/xrpc/${ROLE_SET}`).send({ memberDid, role })
+    settled(request(app(by)).post(`/xrpc/${ROLE_SET}`).send({ memberDid, role }))
+  const sync = () => settled(syncMembershipAwards(ctx, GROUP))
 
   const awards = () => pds.list(BADGE_AWARD_COLLECTION)
   const awardOf = (did: string) =>
@@ -396,7 +406,7 @@ describe('membership badges', () => {
     })
 
     it('an admin leaving may erase their own history', async () => {
-      await updateMembershipAwards(ctx, GROUP, { reconcile: [ADMIN] })
+      await settled(updateMembershipAwards(ctx, GROUP, { reconcile: [ADMIN] }))
       expect(awardOf(ADMIN)).toHaveLength(1)
 
       expect((await remove(ADMIN, ADMIN, true)).status).toBe(200)
@@ -454,16 +464,22 @@ describe('membership badges', () => {
       expect(awardOf(ALICE)[0].value.validUntil).toBeDefined()
     })
 
-    it('does not publish role changes to an open award', async () => {
+    it('keeps an already-published award current: role changes are still written', async () => {
       await add(OWNER, ALICE)
+      const [before] = awardOf(ALICE)
       await setMembershipVisibility(groupDb, 'none')
+      expect((await setRole(OWNER, ALICE, 'admin')).status).toBe(200)
+      const [after] = awardOf(ALICE)
+      expect(after.rkey).toBe(before.rkey)
+      expect(after.value.note).toBe('admin')
+    })
+
+    it('opens no award for a member added under none', async () => {
+      await setMembershipVisibility(groupDb, 'none')
+      await add(ADMIN, ALICE)
       await setRole(OWNER, ALICE, 'admin')
-      expect(awardOf(ALICE)[0].value.note).toBeUndefined()
-      // The change is kept locally and published if visibility comes back.
-      expect((await rowsOf(ALICE))[0].role).toBe('admin')
-      await setMembershipVisibility(groupDb, 'public')
-      await flushMembershipAwards(ctx, GROUP)
-      expect(awardOf(ALICE)[0].value.note).toBe('admin')
+      expect(awards()).toHaveLength(0)
+      expect(await rowsOf(ALICE)).toHaveLength(0)
     })
 
     it('leaves an award that never reached the PDS unpublished, open or ended', async () => {
@@ -496,11 +512,7 @@ describe('membership badges', () => {
 
       await setMembershipVisibility(groupDb, 'public')
       // owner, admin, alice, bob
-      expect(await syncMembershipAwards(ctx, GROUP)).toEqual({
-        backfilled: 4,
-        written: 4,
-        pending: 0,
-      })
+      expect(await sync()).toEqual({ backfilled: 4, queued: 4 })
       expect(awards()).toHaveLength(4)
       expect(awardOf(OWNER)[0].value.note).toBe('owner')
       expect(awardOf(BOB)[0].value.note).toBe('admin')
@@ -508,11 +520,7 @@ describe('membership badges', () => {
         assertValidRecord(BADGE_AWARD_COLLECTION, award.rkey, award.value)
       }
 
-      expect(await syncMembershipAwards(ctx, GROUP)).toEqual({
-        backfilled: 0,
-        written: 0,
-        pending: 0,
-      })
+      expect(await sync()).toEqual({ backfilled: 0, queued: 0 })
       expect(pds.writes('putRecord')).toHaveLength(5) // definition + 4 awards
     })
 
@@ -522,7 +530,7 @@ describe('membership badges', () => {
         .set({ added_at: '2025-03-04 05:06:07' })
         .where('member_did', '=', ADMIN)
         .execute()
-      await syncMembershipAwards(ctx, GROUP)
+      await sync()
       expect(awardOf(ADMIN)[0].value.validFrom).toBe('2025-03-04T05:06:07.000Z')
     })
 
@@ -537,28 +545,22 @@ describe('membership badges', () => {
         .execute()
       await groupDb.deleteFrom('group_members').where('member_did', '=', BOB).execute()
 
-      const result = await syncMembershipAwards(ctx, GROUP)
+      const result = await sync()
       expect(result.backfilled).toBe(2) // owner + admin, seeded without awards
       expect(awardOf(ALICE)[0].value.note).toBe('admin')
       expect(awardOf(BOB)[0].value.validUntil).toBeDefined()
     })
 
-    it('reports writes it could not make as pending', async () => {
+    it('reports what it queued; writes that fail stay pending', async () => {
       pds.failing.add('putRecord')
-      expect(await syncMembershipAwards(ctx, GROUP)).toEqual({
-        backfilled: 2,
-        written: 0,
-        pending: 2,
-      })
+      expect(await sync()).toEqual({ backfilled: 2, queued: 2 })
+      expect(awards()).toHaveLength(0)
+      expect(await flushMembershipAwards(ctx, GROUP)).toEqual({ written: 0, pending: 2 })
     })
 
     it('opens nothing under none', async () => {
       await setMembershipVisibility(groupDb, 'none')
-      expect(await syncMembershipAwards(ctx, GROUP)).toEqual({
-        backfilled: 0,
-        written: 0,
-        pending: 0,
-      })
+      expect(await sync()).toEqual({ backfilled: 0, queued: 0 })
     })
   })
 
@@ -592,17 +594,19 @@ describe('membership badges', () => {
     const NEW_GROUP = 'did:plc:newgroup'
 
     const finalize = (overrides: Partial<AppContext> = {}) =>
-      finalizeGroup(
-        { ...ctx, ...overrides },
-        {
-          groupDid: NEW_GROUP,
-          pdsUrl: 'https://pds.example.com',
-          appPassword: 'app-pass',
-          ownerDid: 'did:plc:founder',
-          recoveryKeyMaterial: null,
-          action: 'group.import',
-          handle: 'newgroup.pds.example.com',
-        },
+      settled(
+        finalizeGroup(
+          { ...ctx, ...overrides },
+          {
+            groupDid: NEW_GROUP,
+            pdsUrl: 'https://pds.example.com',
+            appPassword: 'app-pass',
+            ownerDid: 'did:plc:founder',
+            recoveryKeyMaterial: null,
+            action: 'group.import',
+            handle: 'newgroup.pds.example.com',
+          },
+        ),
       )
 
     it("writes the definition, described by the group's handle, and the owner's award", async () => {
@@ -721,23 +725,27 @@ describe('membership badges', () => {
 
   describe('ownership changes', () => {
     it('ownershipTransfer.accept rewrites both awards with the new roles', async () => {
-      await syncMembershipAwards(ctx, GROUP)
+      await sync()
       await ctx.pendingTransfers.propose(groupDb, OWNER, ADMIN)
 
-      const res = await request(app(ADMIN))
-        .post('/xrpc/app.certified.group.ownershipTransfer.accept')
-        .send({ repo: GROUP })
+      const res = await settled(
+        request(app(ADMIN))
+          .post('/xrpc/app.certified.group.ownershipTransfer.accept')
+          .send({ repo: GROUP }),
+      )
       expect(res.status).toBe(200)
       expect(awardOf(ADMIN)[0].value.note).toBe('owner')
       expect(awardOf(OWNER)[0].value.note).toBe('admin')
     })
 
     it('admin.setOwner rewrites the previous owner and opens an award for a new owner', async () => {
-      await syncMembershipAwards(ctx, GROUP)
-      const res = await request(app(ADMIN))
-        .post('/xrpc/app.certified.group.admin.setOwner')
-        .auth('admin', 'test-admin-pass')
-        .send({ repo: GROUP, newOwner: BOB })
+      await sync()
+      const res = await settled(
+        request(app(ADMIN))
+          .post('/xrpc/app.certified.group.admin.setOwner')
+          .auth('admin', 'test-admin-pass')
+          .send({ repo: GROUP, newOwner: BOB }),
+      )
       expect(res.status).toBe(200)
       expect(awardOf(BOB)[0].value.note).toBe('owner')
       expect(awardOf(OWNER)[0].value.note).toBe('admin')
@@ -745,10 +753,12 @@ describe('membership badges', () => {
 
     it('admin.setOwner for a group with no owner refreshes only the new owner', async () => {
       await groupDb.deleteFrom('group_members').where('member_did', '=', OWNER).execute()
-      const res = await request(app(ADMIN))
-        .post('/xrpc/app.certified.group.admin.setOwner')
-        .auth('admin', 'test-admin-pass')
-        .send({ repo: GROUP, newOwner: ADMIN })
+      const res = await settled(
+        request(app(ADMIN))
+          .post('/xrpc/app.certified.group.admin.setOwner')
+          .auth('admin', 'test-admin-pass')
+          .send({ repo: GROUP, newOwner: ADMIN }),
+      )
       expect(res.status).toBe(200)
       expect(awardOf(ADMIN)[0].value.note).toBe('owner')
       expect(awardOf(OWNER)).toHaveLength(0)
@@ -781,7 +791,7 @@ describe('membership badges', () => {
 
     it('a row changed while its write is in flight stays pending and is rewritten', async () => {
       await seedMember(groupDb, ALICE, 'member')
-      await updateMembershipAwards(ctx, GROUP, { reconcile: [ALICE] })
+      await settled(updateMembershipAwards(ctx, GROUP, { reconcile: [ALICE] }))
       expect(awardOf(ALICE)).toHaveLength(1)
 
       // A pending change to ALICE's award (revision 2)...
@@ -801,7 +811,8 @@ describe('membership badges', () => {
           .execute()
       }
 
-      expect(await flushMembershipAwards(ctx, GROUP)).toEqual({ written: 1, pending: 0 })
+      // Written at revision 2; the change made meanwhile is still pending.
+      expect(await flushMembershipAwards(ctx, GROUP)).toEqual({ written: 1, pending: 1 })
       const [row] = await rowsOf(ALICE)
       expect(row.synced_revision).toBe(2)
       expect(row.revision).toBe(3)

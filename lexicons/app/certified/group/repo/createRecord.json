@@ -38,6 +38,10 @@
         {
           "name": "InvalidSwap",
           "description": "The swapCommit CID did not match the current commit, so nothing was written."
+        },
+        {
+          "name": "ReservedRecord",
+          "description": "The write would forge a membership badge: a definition with badgeType membership, or an award citing the group's membership badge definition. Those records are written only by the group service, for every caller including admins and API keys."
         }
       ]
     }

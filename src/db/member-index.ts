@@ -14,7 +14,17 @@ export interface MemberIndexWriter {
     role: string,
     addedBy: string,
   ): void
-  remove(groupRaw: Database.Database, groupDid: string, memberDid: string): void
+  /**
+   * Delete the membership. `alsoInTransaction` runs against the per-group
+   * connection inside the same transaction, for writes that must commit or roll
+   * back together with the removal (the membership badge bookkeeping).
+   */
+  remove(
+    groupRaw: Database.Database,
+    groupDid: string,
+    memberDid: string,
+    alsoInTransaction?: (groupRaw: Database.Database) => void,
+  ): void
   updateRole(
     groupRaw: Database.Database,
     groupDid: string,
@@ -64,9 +74,15 @@ export class MemberIndex implements MemberIndexWriter {
     })
   }
 
-  remove(groupRaw: Database.Database, groupDid: string, memberDid: string): void {
+  remove(
+    groupRaw: Database.Database,
+    groupDid: string,
+    memberDid: string,
+    alsoInTransaction?: (groupRaw: Database.Database) => void,
+  ): void {
     this.withGlobalAttached(groupRaw, (raw) => {
       raw.prepare(`DELETE FROM group_members WHERE member_did = ?`).run(memberDid)
+      alsoInTransaction?.(raw)
       raw
         .prepare(`DELETE FROM global_db.member_index WHERE member_did = ? AND group_did = ?`)
         .run(memberDid, groupDid)
@@ -171,8 +187,16 @@ export class TestMemberIndex implements MemberIndexWriter {
       .run(memberDid, groupDid, role, addedBy, row.added_at)
   }
 
-  remove(groupRaw: Database.Database, groupDid: string, memberDid: string): void {
-    groupRaw.prepare(`DELETE FROM group_members WHERE member_did = ?`).run(memberDid)
+  remove(
+    groupRaw: Database.Database,
+    groupDid: string,
+    memberDid: string,
+    alsoInTransaction?: (groupRaw: Database.Database) => void,
+  ): void {
+    groupRaw.transaction(() => {
+      groupRaw.prepare(`DELETE FROM group_members WHERE member_did = ?`).run(memberDid)
+      alsoInTransaction?.(groupRaw)
+    })()
     this.globalRaw
       .prepare(`DELETE FROM member_index WHERE member_did = ? AND group_did = ?`)
       .run(memberDid, groupDid)

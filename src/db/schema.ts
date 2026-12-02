@@ -88,6 +88,7 @@ interface GroupSettingsTable {
   id: Generated<number> // always 1 — pinned single row (see migration 006)
   membership_visibility: Generated<string>
   membership_badge_definition_cid: string | null
+  membership_awards_adopted: Generated<number> // 0 | 1
   updated_at: Generated<string>
 }
 

@@ -25,7 +25,7 @@ export type $Output<B = l.BinaryData> = l.InferPayload<typeof $output, B>;
 export type $OutputBody<B = l.BinaryData> = l.InferPayloadBody<typeof $output, B>;
 
 /** Delete a record from the group's repository. Proxied through the user's PDS. */
-const main = /*#__PURE__*/ l.procedure($nsid, $params, $input, $output, ["InvalidSwap"]);
+const main = /*#__PURE__*/ l.procedure($nsid, $params, $input, $output, ["InvalidSwap","ReservedRecord"]);
 
 export { main };
 

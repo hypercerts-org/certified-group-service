@@ -12,6 +12,11 @@ export async function up(db: Kysely<unknown>): Promise<void> {
     // CID of the membership badge definition record in the group's repo, cached
     // once it has been written or adopted. NULL until then.
     .addColumn('membership_badge_definition_cid', 'text')
+    // 1 once award records already in the group's repo (from an earlier
+    // registration of the same account) have been taken over. Checked before
+    // the group's first award write, so a re-imported group never opens a
+    // second award for someone who still has an open one.
+    .addColumn('membership_awards_adopted', 'integer', (col) => col.notNull().defaultTo(0))
     .addColumn('updated_at', 'text', (col) => col.defaultTo(sql`(datetime('now'))`).notNull())
     .execute()
 

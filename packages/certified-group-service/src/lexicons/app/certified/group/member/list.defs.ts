@@ -33,7 +33,7 @@ export { $lxm };
 type Member = { $type?: "app.certified.group.member.list#member";"did":l.DidString;"role":"member" | "admin" | "owner" | l.UnknownString;"addedBy"?:l.DidString;"addedAt":l.DatetimeString;
 
   /**
-   * The member's current membership badge award (app.certified.badge.award) in the group's repo. Absent when none has been published.
+   * The member's current membership badge award (app.certified.badge.award) in the group's repo. Absent when none has been published. The award is rewritten in place when the member's role changes, which changes its CID: identify it by uri, not cid.
    */
   "membershipAward"?:AwardRef };
 

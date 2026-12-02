@@ -2,6 +2,7 @@ import type { Server } from '@atproto/xrpc-server'
 import { XRPCError } from '@atproto/xrpc-server'
 import type { AppContext } from '../../context.js'
 import { registerAuthedMethod, jsonResponse, assertCanWithAudit } from '../util.js'
+import { endMembershipAwardsForDestroy, retireMembershipBadges } from '../../badges/membership.js'
 
 /**
  * app.certified.group.destroy — remove a group from the group service.
@@ -63,6 +64,11 @@ export default function (server: Server, ctx: AppContext) {
       // of the destroy is the service log, not an audit row.
       ctx.logger.info({ groupDid, callerDid }, 'Destroying group')
 
+      // While the group's credentials and award bookkeeping still exist, end
+      // every published membership badge award (best-effort, time-bounded), so
+      // none keeps claiming a membership the service no longer governs.
+      await endMembershipAwardsForDestroy(ctx, groupDid)
+
       // Remove global-DB state first, then the irreversible per-group file last.
       // The two global deletes run in one transaction so they can't half-apply
       // (e.g. member_index cleared but the groups row left behind, which would
@@ -73,6 +79,7 @@ export default function (server: Server, ctx: AppContext) {
         await trx.deleteFrom('member_index').where('group_did', '=', groupDid).execute()
         await trx.deleteFrom('groups').where('did', '=', groupDid).execute()
       })
+      retireMembershipBadges(groupDid)
       await ctx.groupDbs.destroyGroup(groupDid)
 
       return jsonResponse({ groupDid })

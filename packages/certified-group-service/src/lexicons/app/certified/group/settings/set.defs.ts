@@ -24,7 +24,7 @@ export const $output = /*#__PURE__*/ l.jsonPayload({"groupDid":/*#__PURE__*/ l.s
 export type $Output<B = l.BinaryData> = l.InferPayload<typeof $output, B>;
 export type $OutputBody<B = l.BinaryData> = l.InferPayloadBody<typeof $output, B>;
 
-/** Change the group's settings. Requires admin or owner role. When the resulting membershipVisibility is public or memberChoice, the call also reconciles the group's membership badge awards: it writes an award for every current member who lacks one and retries award writes left pending by an earlier failure. Setting none writes nothing; existing awards stay. */
+/** Change the group's settings. Requires admin or owner role. Changing membershipVisibility never rewrites existing records. When the resulting value is public or memberChoice, the call also reconciles the group's membership badge awards: it opens an award for every current member who lacks one, re-verifies the badge definition and retries award writes left pending by an earlier failure. The reconciliation is queued: the call returns before the awards are written to the group's repo. Setting none writes nothing; existing awards stay. */
 const main = /*#__PURE__*/ l.procedure($nsid, $params, $input, $output, ["Unauthorized","Forbidden","InvalidMembershipVisibility"]);
 
 export { main };
@@ -43,17 +43,12 @@ type AwardSync = { $type?: "app.certified.group.settings.set#awardSync";
   "backfilled":number;
 
   /**
-   * Award records written to or deleted from the group's repo by this call.
+   * Award records waiting to be written to (or deleted from) the group's repo when the call returned, backfilled awards included. They are written in the background; a failed write is retried by the group's next membership change or settings.set.
    */
-  "written":number;
-
-  /**
-   * Award writes still pending after this call (the group's PDS failed); retried by the next membership change or settings.set.
-   */
-  "pending":number };
+  "queued":number };
 
 export type { AwardSync };
 
-const awardSync = /*#__PURE__*/ l.typedObject<AwardSync>($nsid, "awardSync", /*#__PURE__*/ l.object({"backfilled":/*#__PURE__*/ l.integer({"minimum":0}),"written":/*#__PURE__*/ l.integer({"minimum":0}),"pending":/*#__PURE__*/ l.integer({"minimum":0})}));
+const awardSync = /*#__PURE__*/ l.typedObject<AwardSync>($nsid, "awardSync", /*#__PURE__*/ l.object({"backfilled":/*#__PURE__*/ l.integer({"minimum":0}),"queued":/*#__PURE__*/ l.integer({"minimum":0})}));
 
 export { awardSync };

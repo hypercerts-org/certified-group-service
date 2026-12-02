@@ -4,7 +4,9 @@ import { sha256 } from 'multiformats/hashes/sha2'
 import { XRPCError } from '@atproto/xrpc'
 import type { AppContext } from '../../src/context.js'
 
-export type FakePdsOp = 'getRecord' | 'putRecord' | 'deleteRecord' | 'createRecord'
+export type FakePdsOp = 'getRecord' | 'listRecords' | 'putRecord' | 'deleteRecord' | 'createRecord'
+
+const READS: readonly FakePdsOp[] = ['getRecord', 'listRecords']
 
 interface StoredRecord {
   cid: string
@@ -36,8 +38,11 @@ export class FakePds {
   readonly calls: Array<{ op: FakePdsOp; collection: string; rkey?: string }> = []
   /** Operations that throw a 502 until removed from the set. */
   readonly failing = new Set<FakePdsOp>()
-  /** Finer-grained failure: throw a 502 for any call this returns true for. */
-  failWhen?: (op: FakePdsOp, input: RecordInput) => boolean
+  /**
+   * Finer-grained failure: throw for any call this returns truthy for — a 502,
+   * or the returned number as the status.
+   */
+  failWhen?: (op: FakePdsOp, input: RecordInput) => boolean | number
   /** Runs inside a write before it is applied (for interleaving tests). */
   beforeWrite?: (op: FakePdsOp, input: RecordInput) => Promise<void> | void
   private nextRkey = 0
@@ -48,10 +53,16 @@ export class FakePds {
 
   private async enter(op: FakePdsOp, input: RecordInput): Promise<void> {
     this.calls.push({ op, collection: input.collection, rkey: input.rkey })
-    if (this.failing.has(op) || this.failWhen?.(op, input)) {
-      throw new XRPCError(502, 'UpstreamFailure', `fake PDS: ${op} failed`)
+    const failure = this.failing.has(op) || this.failWhen?.(op, input)
+    if (failure) {
+      const status = typeof failure === 'number' ? failure : 502
+      throw new XRPCError(
+        status,
+        status === 502 ? 'UpstreamFailure' : 'InvalidRequest',
+        `fake PDS: ${op} failed`,
+      )
     }
-    if (op !== 'getRecord') await this.beforeWrite?.(op, input)
+    if (!READS.includes(op)) await this.beforeWrite?.(op, input)
   }
 
   /** The stored record value at collection/rkey, or undefined. */
@@ -79,8 +90,9 @@ export class FakePds {
     return cid
   }
 
+  /** Calls made, of one operation, or every write when none is named. */
   writes(op?: FakePdsOp) {
-    return this.calls.filter((c) => (op ? c.op === op : c.op !== 'getRecord'))
+    return this.calls.filter((c) => (op ? c.op === op : !READS.includes(c.op)))
   }
 
   agent() {
@@ -94,6 +106,29 @@ export class FakePds {
             uri: `at://${input.repo}/${input.collection}/${input.rkey}`,
             cid: found.cid,
             value: found.value,
+          },
+        }
+      },
+      listRecords: async (input: {
+        repo: string
+        collection: string
+        limit?: number
+        cursor?: string
+      }) => {
+        await this.enter('listRecords', input)
+        const all = this.list(input.collection, input.repo).sort((a, b) =>
+          a.rkey.localeCompare(b.rkey),
+        )
+        const start = input.cursor ? all.findIndex((r) => r.rkey > input.cursor!) : 0
+        const page = start < 0 ? [] : all.slice(start, start + (input.limit ?? 50))
+        return {
+          data: {
+            records: page.map((r) => ({
+              uri: `at://${input.repo}/${input.collection}/${r.rkey}`,
+              cid: r.cid,
+              value: r.value,
+            })),
+            cursor: page.length > 0 ? page[page.length - 1].rkey : undefined,
           },
         }
       },

@@ -91,6 +91,66 @@ describe('MemberIndex (ATTACH DATABASE)', () => {
     expect(indexRow).toBeUndefined()
   })
 
+  it('remove() runs the extra write in the same transaction as the removal', async () => {
+    memberIndex.add(groupRaw, groupDid, memberDid, 'member', addedBy)
+    await groupDb
+      .insertInto('membership_awards')
+      .values({
+        rkey: '3aaaaaaaaaaa2',
+        member_did: memberDid,
+        role: 'member',
+        valid_from: '2026-01-01T00:00:00.000Z',
+        created_at: '2026-01-01T00:00:00.000Z',
+      })
+      .execute()
+
+    // A failing extra write rolls the removal back in both databases.
+    expect(() =>
+      memberIndex.remove(groupRaw, groupDid, memberDid, (raw) => {
+        raw.prepare(`UPDATE membership_awards SET erased = 1 WHERE member_did = ?`).run(memberDid)
+        throw new Error('crash mid-removal')
+      }),
+    ).toThrow('crash mid-removal')
+    const kept = await groupDb
+      .selectFrom('membership_awards')
+      .select('erased')
+      .where('member_did', '=', memberDid)
+      .executeTakeFirstOrThrow()
+    expect(kept.erased).toBe(0)
+    expect(
+      await groupDb
+        .selectFrom('group_members')
+        .select('member_did')
+        .where('member_did', '=', memberDid)
+        .executeTakeFirst(),
+    ).toBeDefined()
+    expect(
+      await globalDb
+        .selectFrom('member_index')
+        .select('member_did')
+        .where('member_did', '=', memberDid)
+        .executeTakeFirst(),
+    ).toBeDefined()
+
+    // A succeeding one commits with it.
+    memberIndex.remove(groupRaw, groupDid, memberDid, (raw) => {
+      raw.prepare(`UPDATE membership_awards SET erased = 1 WHERE member_did = ?`).run(memberDid)
+    })
+    const erased = await groupDb
+      .selectFrom('membership_awards')
+      .select('erased')
+      .where('member_did', '=', memberDid)
+      .executeTakeFirstOrThrow()
+    expect(erased.erased).toBe(1)
+    expect(
+      await groupDb
+        .selectFrom('group_members')
+        .select('member_did')
+        .where('member_did', '=', memberDid)
+        .executeTakeFirst(),
+    ).toBeUndefined()
+  })
+
   it('updateRole() updates both tables', async () => {
     memberIndex.add(groupRaw, groupDid, memberDid, 'member', addedBy)
     memberIndex.updateRole(groupRaw, groupDid, memberDid, 'admin')

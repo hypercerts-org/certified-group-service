@@ -9,6 +9,7 @@ import {
   type AuthedMethodConfig,
 } from '../util.js'
 import type { Operation } from '../../rbac/permissions.js'
+import { assertNotReservedBadgeRecord } from '../../badges/membership.js'
 
 export default function (server: Server, ctx: AppContext) {
   const config: AuthedMethodConfig = {
@@ -30,6 +31,18 @@ export default function (server: Server, ctx: AppContext) {
       await assertCanWithAudit(
         ctx,
         groupDb,
+        callerDid,
+        operation,
+        { collection: input.collection, rkey: input.rkey },
+        auth.credentials,
+      )
+
+      // Membership badge records are the group service's own: no caller, admins
+      // and API keys included, may delete one here (eraseHistory does that).
+      await assertNotReservedBadgeRecord(
+        ctx,
+        groupDb,
+        groupDid,
         callerDid,
         operation,
         { collection: input.collection, rkey: input.rkey },

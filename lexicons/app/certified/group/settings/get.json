@@ -25,7 +25,7 @@
             "membershipVisibility": {
               "type": "string",
               "knownValues": ["public", "memberChoice", "none"],
-              "description": "Whether the group service publishes membership as badge awards (app.certified.badge.award) in the group's repo. public (default): every member gets an award. memberChoice: every member gets an award too; whether the membership is shown is left to the member accepting it with an app.certified.badge.response in their own repo. none: no new awards are written."
+              "description": "The group's intent for its membership badges. It decides whether new awards are written, not what they say: public and memberChoice write identical records. public (default): the group intends every membership to be public, and apps may prompt members to accept their award. memberChoice: each member decides whether to accept their award. none: no new awards are written; existing ones stay. Whatever the value, a client must show a membership only once the member has accepted the award with an app.certified.badge.response in their own repo."
             }
           }
         }

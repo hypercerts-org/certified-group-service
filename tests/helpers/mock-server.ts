@@ -73,6 +73,7 @@ export async function createTestContext(overrides?: Partial<AppContext>): Promis
               getRecord: async () => {
                 throw new ClientXRPCError(400, 'RecordNotFound', 'Could not locate record')
               },
+              listRecords: async () => ({ data: { records: [] } }),
               putRecord: async (_input: unknown) => ({
                 data: {
                   uri: 'at://did:plc:testgroup/app.bsky.feed.post/abc123',

@@ -15,6 +15,7 @@ import { registerXrpcMethods } from './api/index.js'
 import { createFallbackErrorHandler } from './api/error-handler.js'
 import { createHealthHandler } from './health.js'
 import { runGlobalMigrations } from './db/migrate.js'
+import { retryPendingMembershipAwards } from './badges/membership.js'
 import { openSqliteDb } from './db/sqlite.js'
 import { GroupDbPool } from './db/group-db-pool.js'
 import { MemberIndex, backfillMemberIndex } from './db/member-index.js'
@@ -152,6 +153,13 @@ async function main() {
 
   const server = app.listen(config.port, () => {
     logger.info({ port: config.port, groups: groups.length }, 'Group Service started')
+    // Retry membership badge writes that were still pending when the process
+    // last stopped: one group at a time, in the background, errors logged. Not
+    // a backfill — it opens no new awards.
+    void retryPendingMembershipAwards(
+      ctx,
+      groups.map((group) => group.did),
+    )
   })
 
   // Track open sockets so we can destroy idle keep-alive connections on shutdown

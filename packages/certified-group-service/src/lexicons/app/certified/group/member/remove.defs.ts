@@ -24,7 +24,7 @@ export const $output = /*#__PURE__*/ l.jsonPayload({});
 export type $Output<B = l.BinaryData> = l.InferPayload<typeof $output, B>;
 export type $OutputBody<B = l.BinaryData> = l.InferPayloadBody<typeof $output, B>;
 
-/** Remove a member from the group. Requires admin or owner role, except for self-removal. Ends the member's membership badge award, or deletes it with eraseHistory. */
+/** Remove a member from the group. Requires admin or owner role, except for self-removal. Ends the member's membership badge award, or deletes every award of the member with eraseHistory. With eraseHistory, an admin or owner may also name a former member who still has awards: they are deleted and the call succeeds. */
 const main = /*#__PURE__*/ l.procedure($nsid, $params, $input, $output, ["Unauthorized","Forbidden","MemberNotFound","CannotRemoveOwner"]);
 
 export { main };

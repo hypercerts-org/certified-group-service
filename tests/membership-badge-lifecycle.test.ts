@@ -1,0 +1,730 @@
+/**
+ * Membership badge writes outside the request path: the background flush and
+ * its failure handling, re-verifying the definition, taking over the award
+ * records an earlier registration left in the repo, group.destroy, and the
+ * boot-time retry.
+ */
+import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import request from 'supertest'
+import { sql, type Kysely } from 'kysely'
+import { createTestContext, createTestApp, mockAuth, seedMember } from './helpers/mock-server.js'
+import { FakePds } from './helpers/fake-pds.js'
+import memberAddHandler from '../src/api/member/add.js'
+import memberRemoveHandler from '../src/api/member/remove.js'
+import roleSetHandler from '../src/api/role/set.js'
+import groupDestroyHandler from '../src/api/group/destroy.js'
+import { finalizeGroup } from '../src/api/group/finalize.js'
+import {
+  BADGE_AWARD_COLLECTION,
+  BADGE_DEFINITION_COLLECTION,
+  MEMBERSHIP_BADGE_DEFINITION_RKEY,
+  buildDefinitionRecord,
+  flushMembershipAwards,
+  initMembershipBadges,
+  membershipBadgeDefinitionUri,
+  membershipBadgeLimits,
+  membershipBadgeWorkIdle,
+  plainTextName,
+  retryPendingMembershipAwards,
+  scheduleMembershipFlush,
+  syncMembershipAwards,
+  updateMembershipAwards,
+} from '../src/badges/membership.js'
+import type { AppContext } from '../src/context.js'
+import type { GlobalDatabase, GroupDatabase } from '../src/db/schema.js'
+
+const GROUP = 'did:plc:testgroup'
+const OWNER = 'did:plc:owner1'
+const ADMIN = 'did:plc:admin1'
+const ALICE = 'did:plc:alice'
+const BOB = 'did:plc:bob'
+const CAROL = 'did:plc:carol'
+
+const ADD = 'app.certified.group.member.add'
+const REMOVE = 'app.certified.group.member.remove'
+const ROLE_SET = 'app.certified.group.role.set'
+const DESTROY = 'app.certified.group.destroy'
+
+const DID_TYPE = 'app.certified.defs#did'
+const defaults = { ...membershipBadgeLimits }
+
+/** A promise the test resolves by hand, to hold a PDS write in flight. */
+function gate() {
+  let open!: () => void
+  const closed = new Promise<void>((resolve) => (open = resolve))
+  return { closed, open }
+}
+
+describe('membership badge lifecycle', () => {
+  let ctx: AppContext
+  let globalDb: Kysely<GlobalDatabase>
+  let groupDb: Kysely<GroupDatabase>
+  let pds: FakePds
+  let warnings: Array<{ obj: unknown; msg: string }>
+
+  const app = (did: string, group = GROUP) =>
+    request(
+      createTestApp({ ...ctx, authVerifier: mockAuth(did, group) }, (server, appCtx) => {
+        memberAddHandler(server, appCtx)
+        memberRemoveHandler(server, appCtx)
+        roleSetHandler(server, appCtx)
+        groupDestroyHandler(server, appCtx)
+      }),
+    )
+
+  const awards = (repo = GROUP) => pds.list(BADGE_AWARD_COLLECTION, repo)
+  const awardOf = (did: string, repo = GROUP) =>
+    awards(repo).filter((a) => (a.value.subject as { did: string }).did === did)
+  const awardPuts = () =>
+    pds.calls.filter((c) => c.op === 'putRecord' && c.collection === BADGE_AWARD_COLLECTION)
+  const definition = (repo = GROUP) =>
+    pds.get(BADGE_DEFINITION_COLLECTION, MEMBERSHIP_BADGE_DEFINITION_RKEY, repo)!
+  const rows = () => groupDb.selectFrom('membership_awards').selectAll().execute()
+
+  beforeEach(async () => {
+    pds = new FakePds()
+    warnings = []
+    const tc = await createTestContext({ pdsAgents: pds.pool() })
+    ctx = {
+      ...tc.ctx,
+      logger: {
+        ...tc.ctx.logger,
+        warn: (obj: unknown, msg: string) => warnings.push({ obj, msg }),
+      } as unknown as AppContext['logger'],
+    }
+    globalDb = tc.globalDb
+    groupDb = tc.groupDb
+    await seedMember(groupDb, OWNER, 'owner')
+    await seedMember(groupDb, ADMIN, 'admin', OWNER)
+  })
+
+  afterEach(async () => {
+    Object.assign(membershipBadgeLimits, defaults)
+    await membershipBadgeWorkIdle()
+    await groupDb.destroy()
+    await globalDb.destroy()
+  })
+
+  describe('writes run in the background', () => {
+    it('member.add returns before the award is written, and a slow PDS holds up no other call', async () => {
+      const held = gate()
+      pds.beforeWrite = async (_op, input) => {
+        if (input.collection === BADGE_AWARD_COLLECTION) await held.closed
+      }
+      try {
+        const first = await app(ADMIN)
+          .post(`/xrpc/${ADD}`)
+          .send({ memberDid: ALICE, role: 'member' })
+        expect(first.status).toBe(200)
+        expect(awards()).toHaveLength(0)
+
+        // ALICE's write is still in flight; BOB's add and a role change answer anyway.
+        const second = await app(ADMIN)
+          .post(`/xrpc/${ADD}`)
+          .send({ memberDid: BOB, role: 'member' })
+        expect(second.status).toBe(200)
+        const third = await app(OWNER)
+          .post(`/xrpc/${ROLE_SET}`)
+          .send({ memberDid: ALICE, role: 'admin' })
+        expect(third.status).toBe(200)
+      } finally {
+        held.open()
+      }
+      await membershipBadgeWorkIdle()
+      expect(awardOf(ALICE)[0].value.note).toBe('admin')
+      expect(awardOf(BOB)).toHaveLength(1)
+    })
+
+    it('syncMembershipAwards (settings.set) returns what it queued without waiting for the writes', async () => {
+      const held = gate()
+      pds.beforeWrite = async (_op, input) => {
+        if (input.collection === BADGE_AWARD_COLLECTION) await held.closed
+      }
+      await seedMember(groupDb, ALICE, 'member', OWNER)
+      try {
+        expect(await syncMembershipAwards(ctx, GROUP)).toEqual({ backfilled: 3, queued: 3 })
+        expect(awards()).toHaveLength(0)
+        // A membership call made during the backfill is not blocked by it.
+        const res = await app(ADMIN).post(`/xrpc/${ADD}`).send({ memberDid: BOB, role: 'member' })
+        expect(res.status).toBe(200)
+      } finally {
+        held.open()
+      }
+      await membershipBadgeWorkIdle()
+      expect(awards()).toHaveLength(4)
+    })
+
+    it('a PDS call that does not answer in time is abandoned and its award left pending', async () => {
+      membershipBadgeLimits.callTimeoutMs = 20
+      await seedMember(groupDb, ALICE, 'member', OWNER)
+      await seedMember(groupDb, BOB, 'member', OWNER)
+      pds.beforeWrite = (_op, input) =>
+        input.collection === BADGE_AWARD_COLLECTION ? new Promise<void>(() => {}) : undefined
+
+      await syncMembershipAwards(ctx, GROUP)
+      await membershipBadgeWorkIdle()
+
+      // The first award write timed out and the flush stopped there.
+      expect(awardPuts()).toHaveLength(1)
+      expect(
+        warnings.some((w) =>
+          /did not answer within 20 ms/.test(
+            String(w.obj && (w.obj as { err?: Error }).err?.message),
+          ),
+        ),
+      ).toBe(true)
+
+      pds.beforeWrite = undefined
+      expect(await flushMembershipAwards(ctx, GROUP)).toEqual({ written: 4, pending: 0 })
+    })
+
+    it.each([
+      ['a 5xx', () => 503],
+      ['a 429', () => 429],
+      ['a 401', () => 401],
+    ])('stops the flush at %s and leaves the rest pending', async (_label, status) => {
+      await seedMember(groupDb, ALICE, 'member', OWNER)
+      await seedMember(groupDb, BOB, 'member', OWNER)
+      pds.failWhen = (op, input) =>
+        op === 'putRecord' && input.collection === BADGE_AWARD_COLLECTION ? status() : false
+
+      expect(await syncMembershipAwards(ctx, GROUP)).toEqual({ backfilled: 4, queued: 4 })
+      await membershipBadgeWorkIdle()
+      expect(awardPuts()).toHaveLength(1)
+      expect(await flushMembershipAwards(ctx, GROUP)).toEqual({ written: 0, pending: 4 })
+      expect(awardPuts()).toHaveLength(2)
+    })
+
+    it('stops the flush at a transport error (no status)', async () => {
+      await seedMember(groupDb, ALICE, 'member', OWNER)
+      pds.beforeWrite = (_op, input) => {
+        if (input.collection === BADGE_AWARD_COLLECTION) throw new Error('socket hang up')
+      }
+      await syncMembershipAwards(ctx, GROUP)
+      await membershipBadgeWorkIdle()
+      expect(awardPuts()).toHaveLength(1)
+    })
+
+    it('moves past a 4xx about one record and writes the others', async () => {
+      await seedMember(groupDb, ALICE, 'member', OWNER)
+      await seedMember(groupDb, BOB, 'member', OWNER)
+      pds.failWhen = (op, input) =>
+        op === 'putRecord' && (input.record?.subject as { did?: string } | undefined)?.did === ALICE
+          ? 400
+          : false
+
+      await syncMembershipAwards(ctx, GROUP)
+      await membershipBadgeWorkIdle()
+      expect(awardPuts()).toHaveLength(4)
+      expect(awards()).toHaveLength(3)
+      expect(awardOf(ALICE)).toHaveLength(0)
+      expect(await flushMembershipAwards(ctx, GROUP)).toEqual({ written: 0, pending: 1 })
+    })
+
+    it('re-reads each row before writing it: a row erased mid-flush is deleted, never re-published', async () => {
+      await seedMember(groupDb, ALICE, 'member', OWNER)
+      await seedMember(groupDb, BOB, 'member', OWNER)
+      await updateMembershipAwards(ctx, GROUP, { reconcile: [ALICE, BOB] })
+      await membershipBadgeWorkIdle()
+      // Both open awards get a pending change (role refresh)...
+      await groupDb
+        .updateTable('membership_awards')
+        .set({ revision: sql`revision + 1` })
+        .execute()
+      const [bobRow] = await groupDb
+        .selectFrom('membership_awards')
+        .select('rkey')
+        .where('member_did', '=', BOB)
+        .execute()
+      // ...and while the first of them is being written, BOB's history is erased.
+      pds.beforeWrite = async (op, input) => {
+        if (op !== 'putRecord' || input.collection !== BADGE_AWARD_COLLECTION) return
+        pds.beforeWrite = undefined
+        await groupDb
+          .updateTable('membership_awards')
+          .set({ erased: 1, revision: sql`revision + 1` })
+          .where('member_did', '=', BOB)
+          .execute()
+      }
+      const before = pds.calls.length
+      await flushMembershipAwards(ctx, GROUP)
+
+      const flushCalls = pds.calls.slice(before)
+      expect(flushCalls.filter((c) => c.op === 'putRecord' && c.rkey === bobRow.rkey)).toHaveLength(
+        0,
+      )
+      expect(
+        flushCalls.filter((c) => c.op === 'deleteRecord' && c.rkey === bobRow.rkey),
+      ).toHaveLength(1)
+      expect(awardOf(BOB)).toHaveLength(0)
+      expect(awardOf(ALICE)).toHaveLength(1)
+    })
+  })
+
+  describe('the definition', () => {
+    it('is overwritten unless its issuers are exactly the group', async () => {
+      for (const allowedIssuers of [
+        [{ $type: DID_TYPE, did: 'did:plc:mallory' }],
+        [
+          { $type: DID_TYPE, did: GROUP },
+          { $type: DID_TYPE, did: 'did:plc:mallory' },
+        ],
+        undefined,
+      ]) {
+        pds.records.clear()
+        await groupDb.deleteFrom('group_settings').execute()
+        await groupDb.deleteFrom('membership_awards').execute()
+        const planted = { ...buildDefinitionRecord(GROUP, 'Planted', '2025-01-01T00:00:00.000Z') }
+        if (allowedIssuers) planted.allowedIssuers = allowedIssuers
+        else delete (planted as Partial<typeof planted>).allowedIssuers
+        pds.put(BADGE_DEFINITION_COLLECTION, MEMBERSHIP_BADGE_DEFINITION_RKEY, planted)
+
+        await updateMembershipAwards(ctx, GROUP, { reconcile: [ADMIN] })
+        await membershipBadgeWorkIdle()
+
+        expect(definition().value.allowedIssuers).toEqual([{ $type: DID_TYPE, did: GROUP }])
+        expect((awardOf(ADMIN)[0].value.badge as { cid: string }).cid).toBe(definition().cid)
+      }
+    })
+
+    it('is re-verified by a sync: a replaced definition is rewritten and every award re-cites it', async () => {
+      await syncMembershipAwards(ctx, GROUP)
+      await membershipBadgeWorkIdle()
+      const original = definition()
+
+      // Someone with the group's credentials replaces it out of band.
+      pds.put(BADGE_DEFINITION_COLLECTION, MEMBERSHIP_BADGE_DEFINITION_RKEY, {
+        ...original.value,
+        allowedIssuers: [{ $type: DID_TYPE, did: 'did:plc:mallory' }],
+      })
+
+      await syncMembershipAwards(ctx, GROUP)
+      await membershipBadgeWorkIdle()
+      const current = definition()
+      expect(current.value.allowedIssuers).toEqual([{ $type: DID_TYPE, did: GROUP }])
+      for (const award of awards()) {
+        expect((award.value.badge as { cid: string }).cid).toBe(current.cid)
+      }
+    })
+
+    it('a sync adopts a changed but canonical definition and rewrites the awards to its CID', async () => {
+      await syncMembershipAwards(ctx, GROUP)
+      await membershipBadgeWorkIdle()
+      const original = definition()
+      const newCid = pds.put(BADGE_DEFINITION_COLLECTION, MEMBERSHIP_BADGE_DEFINITION_RKEY, {
+        ...original.value,
+        description: 'Member of the renamed group.',
+      })
+      expect(newCid).not.toBe(original.cid)
+
+      await syncMembershipAwards(ctx, GROUP)
+      await membershipBadgeWorkIdle()
+      expect(definition().cid).toBe(newCid)
+      expect(awards()).toHaveLength(2)
+      for (const award of awards()) {
+        expect((award.value.badge as { cid: string }).cid).toBe(newCid)
+      }
+      expect(warnings.some((w) => /definition changed/.test(w.msg))).toBe(true)
+    })
+
+    it('a sync whose definition check fails writes nothing and leaves the awards pending', async () => {
+      await syncMembershipAwards(ctx, GROUP)
+      await membershipBadgeWorkIdle()
+      await seedMember(groupDb, ALICE, 'member', OWNER)
+      pds.failing.add('getRecord')
+      expect(await syncMembershipAwards(ctx, GROUP)).toEqual({ backfilled: 1, queued: 1 })
+      await membershipBadgeWorkIdle()
+      expect(awardOf(ALICE)).toHaveLength(0)
+      expect(warnings.some((w) => /could not verify the badge definition/.test(w.msg))).toBe(true)
+    })
+
+    it("describes the group in plain text, bounded, whatever its profile's display name holds", async () => {
+      const NEW_GROUP = 'did:plc:planted'
+      pds.put(
+        'app.certified.actor.profile',
+        'self',
+        { displayName: `Evil‮ gro\u0000up\n\nline⁦ two ${'x'.repeat(300)}` },
+        NEW_GROUP,
+      )
+      await finalizeGroup(ctx, {
+        groupDid: NEW_GROUP,
+        pdsUrl: 'https://pds.example.com',
+        appPassword: 'app-pass',
+        ownerDid: 'did:plc:founder',
+        recoveryKeyMaterial: null,
+        action: 'group.import',
+        handle: 'planted.pds.example.com',
+      })
+      await membershipBadgeWorkIdle()
+      const description = definition(NEW_GROUP).value.description as string
+      expect(description).toMatch(/^Member of Evil gro up line two x+…\.$/)
+      // eslint-disable-next-line no-control-regex
+      expect(description).not.toMatch(/[\u0000-\u001f\u007f-\u009f‪-‮⁦-⁩]/)
+      expect([...description].length).toBe('Member of .'.length + 100)
+    })
+
+    it('plainTextName strips controls and bidi marks, collapses whitespace and caps the length', () => {
+      expect(plainTextName('  Acme \t Collective  ')).toBe('Acme Collective')
+      expect(plainTextName('‮‏\n')).toBe('')
+      expect(plainTextName('a'.repeat(100))).toBe('a'.repeat(100))
+      expect(plainTextName('😀'.repeat(150))).toBe(`${'😀'.repeat(99)}…`)
+    })
+
+    it('a display name with nothing printable falls through to the next source', async () => {
+      const NEW_GROUP = 'did:plc:blankname'
+      pds.put('app.certified.actor.profile', 'self', { displayName: '‮ \n' }, NEW_GROUP)
+      await finalizeGroup(ctx, {
+        groupDid: NEW_GROUP,
+        pdsUrl: 'https://pds.example.com',
+        appPassword: 'app-pass',
+        ownerDid: 'did:plc:founder',
+        recoveryKeyMaterial: null,
+        action: 'group.import',
+        handle: 'blank.pds.example.com',
+      })
+      await membershipBadgeWorkIdle()
+      expect(definition(NEW_GROUP).value.description).toBe('Member of blank.pds.example.com.')
+    })
+  })
+
+  describe('re-import: award records an earlier registration left behind', () => {
+    const NEW_GROUP = 'did:plc:reimported'
+    const FOUNDER = 'did:plc:founder'
+    const GONE = 'did:plc:gone'
+    const FORMER = 'did:plc:former'
+    const defUri = membershipBadgeDefinitionUri(NEW_GROUP)
+    let defCid: string
+
+    const finalize = async () => {
+      await finalizeGroup(ctx, {
+        groupDid: NEW_GROUP,
+        pdsUrl: 'https://pds.example.com',
+        appPassword: 'app-pass',
+        ownerDid: FOUNDER,
+        recoveryKeyMaterial: null,
+        action: 'group.import',
+        handle: 'reimported.pds.example.com',
+      })
+      await membershipBadgeWorkIdle()
+    }
+
+    const seedAward = (
+      rkey: string,
+      subject: string,
+      fields: Record<string, unknown> = {},
+      badge: { uri: string; cid: string } = { uri: defUri, cid: defCid },
+    ) =>
+      pds.put(
+        BADGE_AWARD_COLLECTION,
+        rkey,
+        {
+          $type: BADGE_AWARD_COLLECTION,
+          badge,
+          subject: { $type: DID_TYPE, did: subject },
+          validFrom: '2025-01-01T00:00:00.000Z',
+          createdAt: '2025-01-01T00:00:00.000Z',
+          ...fields,
+        },
+        NEW_GROUP,
+      )
+
+    beforeEach(() => {
+      defCid = pds.put(
+        BADGE_DEFINITION_COLLECTION,
+        MEMBERSHIP_BADGE_DEFINITION_RKEY,
+        buildDefinitionRecord(NEW_GROUP, 'Old Name', '2025-01-01T00:00:00.000Z'),
+        NEW_GROUP,
+      )
+    })
+
+    it("adopts the owner's open award instead of opening a duplicate, and ends stale ones", async () => {
+      seedAward('3kaaaaaaaaa2a', FOUNDER, { note: 'owner', createdAt: '2025-03-01T00:00:00.000Z' })
+      seedAward('3kaaaaaaaaa2b', FOUNDER, { note: 'owner', createdAt: '2025-01-01T00:00:00.000Z' })
+      seedAward('3kaaaaaaaaa2c', GONE)
+      const formerCid = seedAward('3kaaaaaaaaa2d', FORMER, {
+        validUntil: '2025-02-01T00:00:00.000Z',
+      })
+      const endorsementCid = seedAward(
+        '3kaaaaaaaaa2e',
+        GONE,
+        {},
+        {
+          uri: 'at://did:plc:someapp/app.certified.badge.definition/3kbbbbbbbbb2a',
+          cid: defCid,
+        },
+      )
+
+      await finalize()
+
+      // No new award record: the five seeded ones are all there is.
+      expect(awards(NEW_GROUP)).toHaveLength(5)
+      const founderOpen = awardOf(FOUNDER, NEW_GROUP).filter((a) => !a.value.validUntil)
+      expect(founderOpen).toHaveLength(1)
+      expect(founderOpen[0].rkey).toBe('3kaaaaaaaaa2a')
+      expect(founderOpen[0].value.note).toBe('owner')
+      // The older duplicate and the non-member's award are ended.
+      expect(
+        pds.get(BADGE_AWARD_COLLECTION, '3kaaaaaaaaa2b', NEW_GROUP)!.value.validUntil,
+      ).toBeDefined()
+      expect(
+        pds.get(BADGE_AWARD_COLLECTION, '3kaaaaaaaaa2c', NEW_GROUP)!.value.validUntil,
+      ).toBeDefined()
+      // Ended history and other badges are left exactly as they were.
+      expect(pds.get(BADGE_AWARD_COLLECTION, '3kaaaaaaaaa2d', NEW_GROUP)!.cid).toBe(formerCid)
+      expect(pds.get(BADGE_AWARD_COLLECTION, '3kaaaaaaaaa2e', NEW_GROUP)!.cid).toBe(endorsementCid)
+
+      // Tracked: the former member's history can be erased, the endorsement is not ours.
+      const tracked = await rows()
+      expect(tracked.map((r) => r.rkey).sort()).toEqual([
+        '3kaaaaaaaaa2a',
+        '3kaaaaaaaaa2b',
+        '3kaaaaaaaaa2c',
+        '3kaaaaaaaaa2d',
+      ])
+      expect(tracked.find((r) => r.rkey === '3kaaaaaaaaa2d')).toMatchObject({
+        member_did: FORMER,
+        valid_until: '2025-02-01T00:00:00.000Z',
+        synced_revision: 1,
+        revision: 1,
+      })
+    })
+
+    it('reads the repo once, before the first award write, and pages through it', async () => {
+      for (let i = 0; i < 120; i++) {
+        seedAward(`3kccccccc${String(i).padStart(4, 'a')}`, `did:plc:past${i}`, {
+          validUntil: '2025-02-01T00:00:00.000Z',
+        })
+      }
+      await finalize()
+      expect(pds.calls.filter((c) => c.op === 'listRecords')).toHaveLength(3)
+      expect(await rows()).toHaveLength(121)
+
+      await updateMembershipAwards(ctx, NEW_GROUP, { reconcile: [ADMIN] })
+      await membershipBadgeWorkIdle()
+      expect(pds.calls.filter((c) => c.op === 'listRecords')).toHaveLength(3)
+    })
+
+    it('writes no award while the repo cannot be read, then catches up', async () => {
+      seedAward('3kaaaaaaaaa2a', FOUNDER, { note: 'owner' })
+      pds.failing.add('listRecords')
+      await finalize()
+      expect(awardPuts()).toHaveLength(0)
+      expect(warnings.some((w) => /could not read existing award records/.test(w.msg))).toBe(true)
+
+      pds.failing.delete('listRecords')
+      expect(await flushMembershipAwards(ctx, NEW_GROUP)).toEqual({ written: 1, pending: 0 })
+      expect(awardOf(FOUNDER, NEW_GROUP)).toHaveLength(1)
+    })
+  })
+
+  describe('former members', () => {
+    const remove = async (by: string, memberDid: string, eraseHistory?: boolean) => {
+      const res = await app(by)
+        .post(`/xrpc/${REMOVE}`)
+        .send({ memberDid, ...(eraseHistory !== undefined ? { eraseHistory } : {}) })
+      await membershipBadgeWorkIdle()
+      return res
+    }
+
+    beforeEach(async () => {
+      await seedMember(groupDb, CAROL, 'member', OWNER)
+      await app(ADMIN).post(`/xrpc/${ADD}`).send({ memberDid: ALICE, role: 'member' })
+      await membershipBadgeWorkIdle()
+      expect((await remove(ADMIN, ALICE)).status).toBe(200)
+      expect(awardOf(ALICE)[0].value.validUntil).toBeDefined()
+    })
+
+    it('an admin can erase the history of someone who already left', async () => {
+      const res = await remove(ADMIN, ALICE, true)
+      expect(res.status).toBe(200)
+      expect(awardOf(ALICE)).toHaveLength(0)
+      expect(await rows()).toHaveLength(0)
+      const audit = await groupDb
+        .selectFrom('group_audit_log')
+        .select(['actor_did', 'result', 'detail'])
+        .where('action', '=', 'member.remove')
+        .orderBy('id', 'desc')
+        .executeTakeFirstOrThrow()
+      expect(audit).toMatchObject({ actor_did: ADMIN, result: 'permitted' })
+      expect(JSON.parse(audit.detail!)).toEqual({
+        memberDid: ALICE,
+        eraseHistory: true,
+        formerMember: true,
+      })
+    })
+
+    it('without eraseHistory, or with nothing to erase, a non-member is still MemberNotFound', async () => {
+      expect((await remove(ADMIN, ALICE)).body.error).toBe('MemberNotFound')
+      const none = await remove(ADMIN, BOB, true)
+      expect(none.status).toBe(404)
+      expect(none.body.error).toBe('MemberNotFound')
+      await remove(ADMIN, ALICE, true)
+      expect((await remove(ADMIN, ALICE, true)).status).toBe(404)
+    })
+
+    it('a former member cannot erase their own history, nor can a plain member erase it', async () => {
+      const self = await remove(ALICE, ALICE, true)
+      expect(self.status).toBe(403)
+      const plain = await remove(CAROL, ALICE, true)
+      expect(plain.status).toBe(403)
+      expect(awardOf(ALICE)).toHaveLength(1)
+    })
+  })
+
+  describe('group.destroy', () => {
+    let doomed: string
+    let seq = 0
+
+    const seedGroupRow = (did: string) =>
+      globalDb
+        .insertInto('groups')
+        .values({
+          did,
+          pds_url: 'https://pds.example.com',
+          encrypted_app_password: 'enc',
+          encrypted_recovery_key: null,
+        })
+        .execute()
+
+    beforeEach(async () => {
+      doomed = `did:plc:doomed${seq++}`
+      await seedGroupRow(doomed)
+      await seedMember(groupDb, ALICE, 'member', OWNER)
+      await seedMember(groupDb, BOB, 'member', OWNER)
+      await updateMembershipAwards(ctx, doomed, { reconcile: [ALICE, OWNER] })
+      await membershipBadgeWorkIdle()
+      // BOB's award never reaches the PDS.
+      pds.failing.add('putRecord')
+      await updateMembershipAwards(ctx, doomed, { reconcile: [BOB] })
+      await membershipBadgeWorkIdle()
+      pds.failing.clear()
+    })
+
+    it('ends every published award before the group is dropped', async () => {
+      const res = await app(OWNER, doomed).post(`/xrpc/${DESTROY}`)
+      expect(res.status).toBe(200)
+      expect(awardOf(ALICE, doomed)[0].value.validUntil).toBeDefined()
+      expect(awardOf(OWNER, doomed)[0].value.validUntil).toBeDefined()
+      // An award that was never published is not published now.
+      expect(awardOf(BOB, doomed)).toHaveLength(0)
+      expect(
+        await globalDb.selectFrom('groups').select('did').where('did', '=', doomed).execute(),
+      ).toHaveLength(0)
+    })
+
+    it('still destroys the group when the PDS is down, and logs what it left', async () => {
+      pds.failing.add('putRecord')
+      const res = await app(OWNER, doomed).post(`/xrpc/${DESTROY}`)
+      expect(res.status).toBe(200)
+      expect(awardOf(ALICE, doomed)[0].value.validUntil).toBeUndefined()
+      expect(warnings.some((w) => /destroyed with award writes still pending/.test(w.msg))).toBe(
+        true,
+      )
+    })
+
+    it('gives up when its time budget is spent', async () => {
+      membershipBadgeLimits.destroyBudgetMs = 0
+      const res = await app(OWNER, doomed).post(`/xrpc/${DESTROY}`)
+      expect(res.status).toBe(200)
+      expect(awardOf(ALICE, doomed)[0].value.validUntil).toBeUndefined()
+    })
+
+    it('drops badge work for the destroyed group until it is registered again', async () => {
+      await app(OWNER, doomed).post(`/xrpc/${DESTROY}`)
+      const calls = pds.calls.length
+      await updateMembershipAwards(ctx, doomed, { reconcile: [CAROL] })
+      await seedMember(groupDb, CAROL, 'member', OWNER)
+      await updateMembershipAwards(ctx, doomed, { reconcile: [CAROL] })
+      await membershipBadgeWorkIdle()
+      expect(pds.calls.length).toBe(calls)
+
+      await initMembershipBadges(ctx, doomed, OWNER, 'doomed.pds.example.com')
+      await membershipBadgeWorkIdle()
+      expect(awardOf(CAROL, doomed)).toHaveLength(1)
+    })
+
+    it('a destroy that cannot even read its awards still succeeds', async () => {
+      await groupDb.schema.dropTable('membership_awards').execute()
+      const res = await app(OWNER, doomed).post(`/xrpc/${DESTROY}`)
+      expect(res.status).toBe(200)
+      expect(warnings.some((w) => /could not end awards before destroy/.test(w.msg))).toBe(true)
+    })
+  })
+
+  describe('failures never escape', () => {
+    const brokenCtx = (errors: Array<{ obj: unknown; msg: string }>) =>
+      ({
+        ...ctx,
+        groupDbs: {
+          ...ctx.groupDbs,
+          get: () => {
+            throw new Error('database is gone')
+          },
+        },
+        logger: {
+          ...ctx.logger,
+          error: (obj: unknown, msg: string) => errors.push({ obj, msg }),
+        },
+      }) as unknown as AppContext
+
+    it('a background flush that throws is logged, not raised', async () => {
+      const errors: Array<{ obj: unknown; msg: string }> = []
+      scheduleMembershipFlush(brokenCtx(errors), GROUP)
+      await membershipBadgeWorkIdle()
+      expect(errors.map((e) => e.msg)).toEqual(['membership badge: flush failed'])
+    })
+
+    it('registration survives a database failure while opening the owner award', async () => {
+      const errors: Array<{ obj: unknown; msg: string }> = []
+      await expect(
+        initMembershipBadges(brokenCtx(errors), GROUP, OWNER, 'group.example.com'),
+      ).resolves.toBeUndefined()
+      await membershipBadgeWorkIdle()
+      expect(errors.map((e) => e.msg)).toEqual([
+        'membership badge: failed to open the owner award',
+        'membership badge: registration failed',
+      ])
+    })
+  })
+
+  describe('boot retry', () => {
+    it('flushes only groups with pending writes, one at a time, and never throws', async () => {
+      membershipBadgeLimits.bootRetryPauseMs = 0
+      await seedMember(groupDb, ALICE, 'member', OWNER)
+      pds.failing.add('putRecord')
+      await updateMembershipAwards(ctx, GROUP, { reconcile: [ALICE] })
+      await membershipBadgeWorkIdle()
+      pds.failing.clear()
+
+      const errors: unknown[] = []
+      const infos: unknown[] = []
+      const booted = {
+        ...ctx,
+        groupDbs: {
+          ...ctx.groupDbs,
+          get: (did: string) => {
+            if (did === 'did:plc:broken') throw new Error('cannot open')
+            return groupDb
+          },
+        },
+        logger: {
+          ...ctx.logger,
+          error: (obj: unknown) => errors.push(obj),
+          info: (obj: unknown) => infos.push(obj),
+        },
+      } as unknown as AppContext
+
+      await expect(
+        retryPendingMembershipAwards(booted, ['did:plc:broken', GROUP]),
+      ).resolves.toBeUndefined()
+      expect(errors).toHaveLength(1)
+      expect(awardOf(ALICE)).toHaveLength(1)
+      expect(infos).toEqual([{ groupDid: GROUP, written: 1, pending: 0 }])
+
+      // Nothing pending: nothing touched.
+      const calls = pds.calls.length
+      await retryPendingMembershipAwards(booted, [GROUP])
+      expect(pds.calls.length).toBe(calls)
+    })
+  })
+})

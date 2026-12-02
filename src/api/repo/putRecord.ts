@@ -10,6 +10,7 @@ import {
 } from '../util.js'
 import { canPerform, type Operation } from '../../rbac/permissions.js'
 import { repoScopesCover } from '../../auth/scopes.js'
+import { assertNotReservedBadgeRecord } from '../../badges/membership.js'
 
 export default function (server: Server, ctx: AppContext) {
   const config: AuthedMethodConfig = {
@@ -70,6 +71,18 @@ export default function (server: Server, ctx: AppContext) {
           createOnly = true
         }
       }
+
+      // Membership badge records are the group service's own: no caller, admins
+      // and API keys included, may forge, overwrite or replace one here.
+      await assertNotReservedBadgeRecord(
+        ctx,
+        groupDb,
+        groupDid,
+        callerDid,
+        operation,
+        { collection: input.collection, rkey: input.rkey, record: input.record },
+        auth.credentials,
+      )
 
       // Forward to group's PDS. Send the resolved group DID as `repo` — the
       // caller may have supplied a handle, which the PDS won't accept. If the

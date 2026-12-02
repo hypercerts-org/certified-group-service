@@ -13,14 +13,20 @@ import {
 /**
  * app.certified.group.settings.set — change the group's settings. Admin or owner.
  *
- * `membershipVisibility` decides whether membership is published as badge
- * awards in the group's repo. Changing it never rewrites existing records, with
- * one exception: whenever the resulting value is `public` or `memberChoice`,
- * the call also reconciles — it opens awards for current members who lack one
- * (the backfill when switching back from `none`, or for a group that predates
- * membership badges) and retries award writes left pending by an earlier PDS
- * failure. Setting the current value again is therefore the way to run that
+ * `membershipVisibility` records the group's intent for its membership badges
+ * and decides whether new awards are written. Changing it never rewrites
+ * existing records, with one exception: whenever the resulting value is
+ * `public` or `memberChoice`, the call also reconciles — it opens awards for
+ * current members who lack one (the backfill when switching back from `none`,
+ * or for a group that predates membership badges), re-verifies the badge
+ * definition and retries award writes left pending by an earlier PDS failure.
+ * Setting the current value again is therefore the way to run that
  * reconciliation. Setting `none` writes nothing.
+ *
+ * The reconciliation's local part runs before the response; the PDS writes are
+ * queued and run in the background, so the response reports what was queued,
+ * not what was written, and other membership calls are never held up by a
+ * large backfill.
  */
 export default function (server: Server, ctx: AppContext) {
   registerAuthedMethod(server, 'app.certified.group.settings.set', ctx, {

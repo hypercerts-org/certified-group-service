@@ -52,7 +52,7 @@
         "membershipAward": {
           "type": "ref",
           "ref": "#awardRef",
-          "description": "The member's current membership badge award (app.certified.badge.award) in the group's repo. Absent when none has been published."
+          "description": "The member's current membership badge award (app.certified.badge.award) in the group's repo. Absent when none has been published. The award is rewritten in place when the member's role changes, which changes its CID: identify it by uri, not cid."
         }
       }
     },

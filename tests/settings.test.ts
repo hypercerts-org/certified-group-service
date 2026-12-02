@@ -13,7 +13,11 @@ import settingsGetHandler from '../src/api/settings/get.js'
 import settingsSetHandler from '../src/api/settings/set.js'
 import memberAddHandler from '../src/api/member/add.js'
 import { scopeNeededFor } from '../src/auth/scopes.js'
-import { BADGE_AWARD_COLLECTION } from '../src/badges/membership.js'
+import {
+  BADGE_AWARD_COLLECTION,
+  flushMembershipAwards,
+  membershipBadgeWorkIdle,
+} from '../src/badges/membership.js'
 import type { AppContext } from '../src/context.js'
 import type { GroupDatabase } from '../src/db/schema.js'
 
@@ -151,19 +155,25 @@ describe('group settings', () => {
       expect(res.body).toEqual({
         groupDid: GROUP,
         membershipVisibility: 'public',
-        membershipAwards: { backfilled: 4, written: 4, pending: 0 },
+        membershipAwards: { backfilled: 4, queued: 4 },
       })
+      await membershipBadgeWorkIdle()
       expect(pds.list(BADGE_AWARD_COLLECTION)).toHaveLength(4)
     })
 
     it('setting the current value again reconciles: retries pending writes, backfills nothing new', async () => {
       pds.failing.add('putRecord')
       const first = await as(ADMIN).post(`/xrpc/${SET}`).send({ membershipVisibility: 'public' })
-      expect(first.body.membershipAwards).toEqual({ backfilled: 3, written: 0, pending: 3 })
+      expect(first.body.membershipAwards).toEqual({ backfilled: 3, queued: 3 })
+      await membershipBadgeWorkIdle()
+      expect(pds.list(BADGE_AWARD_COLLECTION)).toHaveLength(0)
 
       pds.failing.delete('putRecord')
       const retry = await as(ADMIN).post(`/xrpc/${SET}`).send({ membershipVisibility: 'public' })
-      expect(retry.body.membershipAwards).toEqual({ backfilled: 0, written: 3, pending: 0 })
+      expect(retry.body.membershipAwards).toEqual({ backfilled: 0, queued: 3 })
+      await membershipBadgeWorkIdle()
+      expect(pds.list(BADGE_AWARD_COLLECTION)).toHaveLength(3)
+      expect(await flushMembershipAwards(ctx, GROUP)).toEqual({ written: 0, pending: 0 })
     })
 
     it('memberChoice backfills like public', async () => {
@@ -191,6 +201,7 @@ describe('group settings', () => {
     it('rejects a missing value', async () => {
       const res = await as(ADMIN).post(`/xrpc/${SET}`).send({})
       expect(res.status).toBe(400)
+      expect(res.body.error).toBe('InvalidRequest')
     })
 
     it('works on the supported path (aud = service DID, repo in the body)', async () => {

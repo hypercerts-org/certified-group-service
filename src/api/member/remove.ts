@@ -10,7 +10,11 @@ import {
 } from '../util.js'
 import { ForbiddenError } from '../../errors.js'
 import { ROLE_HIERARCHY, canPerform, type Role } from '../../rbac/permissions.js'
-import { updateMembershipAwards } from '../../badges/membership.js'
+import {
+  eraseFormerMemberAwards,
+  recordRemovalInTransaction,
+  scheduleMembershipFlush,
+} from '../../badges/membership.js'
 
 export default function (server: Server, ctx: AppContext) {
   registerAuthedMethod(server, 'app.certified.group.member.remove', ctx, {
@@ -63,6 +67,20 @@ export default function (server: Server, ctx: AppContext) {
         if (callerDid === memberDid) {
           throw new XRPCError(403, 'Not a member of this group', 'Forbidden')
         }
+        // A former member's badge history can still be erased by an admin or
+        // owner (the role check above already passed): their awards are deleted
+        // and the call succeeds. Nothing to erase is still MemberNotFound.
+        if (erase && (await eraseFormerMemberAwards(ctx, groupDid, memberDid))) {
+          await ctx.audit.log(groupDb, callerDid, 'member.remove', 'permitted', {
+            memberDid,
+            eraseHistory: true,
+            formerMember: true,
+            ...(auth.credentials.authKind === 'apiKey'
+              ? { apiKeyRef: auth.credentials.apiKeyRef }
+              : {}),
+          })
+          return jsonResponse({})
+        }
         throw new XRPCError(404, 'Member not found', 'MemberNotFound')
       }
 
@@ -94,8 +112,15 @@ export default function (server: Server, ctx: AppContext) {
         throw new ForbiddenError(reason)
       }
 
+      // The membership badge change (end the award, or mark every award for
+      // deletion) commits in the same transaction as the removal, so a crash
+      // cannot keep one and lose the other. The PDS writes follow in the
+      // background.
       const groupRaw = ctx.groupDbs.getRaw(groupDid)
-      ctx.memberIndex.remove(groupRaw, groupDid, memberDid)
+      const now = new Date().toISOString()
+      ctx.memberIndex.remove(groupRaw, groupDid, memberDid, (raw) =>
+        recordRemovalInTransaction(raw, memberDid, erase, now),
+      )
 
       // If the removed member was a party to a pending ownership transfer, that
       // proposal is now stale — drop it so it can't be resurrected if the DID is
@@ -110,14 +135,9 @@ export default function (server: Server, ctx: AppContext) {
           : {}),
       })
 
-      // End the membership badge award (validUntil = now), or with eraseHistory
-      // delete every award this member holds in the group's repo. Best-effort:
-      // a failed write is left pending and never fails member.remove.
-      await updateMembershipAwards(
-        ctx,
-        groupDid,
-        erase ? { erase: [memberDid] } : { reconcile: [memberDid] },
-      )
+      // Write the ended (or delete the erased) awards in the background; a
+      // failed write is left pending and never fails member.remove.
+      scheduleMembershipFlush(ctx, groupDid)
 
       return jsonResponse({})
     },
