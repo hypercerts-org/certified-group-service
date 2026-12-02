@@ -281,12 +281,12 @@ A single-row table holding the current pending ownership proposal. Expiry is laz
 
 A single-row table (`id` is always 1) of group-level settings. A group without a row has the defaults.
 
-| Column                            | Description                                                                                                                                                                                                       |
-| --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `membership_visibility`           | `public` (default), `memberChoice` or `none`                                                                                                                                                                      |
-| `membership_badge_definition_cid` | CID of the group's membership badge definition once written or adopted; null until then                                                                                                                           |
-| `membership_awards_adopted`       | 1 once the award records already in the repo (from an earlier registration) were taken over, or when there can be none (a registered group, one that predates badges); no row or 0: the takeover still has to run |
-| `updated_at`                      | Last change                                                                                                                                                                                                       |
+| Column                            | Description                                                                                                                                                                                                                                                 |
+| --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `membership_visibility`           | `public` (default), `memberChoice` or `none`                                                                                                                                                                                                                |
+| `membership_badge_definition_cid` | CID of the group's membership badge definition once written or adopted; null until then                                                                                                                                                                     |
+| `membership_awards_adopted`       | 1 once the award records already in the repo (from an earlier registration) were taken over, or when there can be none (a registered group, one that predates badges and where no member wrote an award record); no row or 0: the takeover still has to run |
+| `updated_at`                      | Last change                                                                                                                                                                                                                                                 |
 
 #### `membership_awards`
 
@@ -386,11 +386,14 @@ request. The flush re-reads each row immediately before writing it, so a row
 changed or erased since the flush started is written as it is now; and a write
 that succeeds while the row changed underneath records the revision it wrote,
 not the current one, so the newer change is still flushed. A flush starts no
-new write once `flushBudgetMs` (60 s) has passed and it has written at least
-one row; a job at the back of the queue carries on with the rows it had not
+new write once `flushBudgetMs` (60 s) has passed and it has attempted at least
+one write; a job at the back of the queue carries on with the rows it had not
 reached (never from the first row again, so the chain ends), and other work
-queued for the group in the meantime gets its turn. While a destroy runs, every
-other flush stops before its next write (see Destroy).
+queued for the group in the meantime gets its turn. Each flush from the top
+replaces the group's token in `latestFlush`, and a continuation carrying an
+older token stops at once — the newer flush's list holds every row still
+pending — so a group has one live chain however many flushes paused. While a
+destroy runs, every other flush stops before its next write (see Destroy).
 
 **Failures leave rows pending; they never fail the request.** Errors are logged
 (`membership badge: ...`), never thrown. Each PDS call is aborted after
@@ -457,13 +460,16 @@ is every record of a DID that already has erased rows: an `eraseHistory` made
 before the takeover could run covers the records it then finds.
 `membership_awards_adopted` makes this a one-time step. Until the listing has
 succeeded no award is written, so the owner cannot end up with two open awards.
-Only imports need it: `group.register` creates a new account, and a group that
-existed before membership badges never had an award written for it, so
-`initMembershipBadges` marks a registered group adopted and migration 006 marks
-every group that already had members. A missing row means not adopted, so
-anything unmarked runs the takeover, which is always safe. Awards members
-planted before the reserved-record refusals existed are therefore deleted
-automatically only in imported groups; elsewhere an admin can delete them.
+Imports need it: `group.register` creates a new account, and a group that
+existed before membership badges never had an award written for it by the
+service, so `initMembershipBadges` marks a registered group adopted and
+migration 006 marks every group that already had members — unless one of them
+wrote an award record through the repo endpoints (a `group_record_authors` row
+in `app.certified.badge.award`). A missing row means not adopted, so anything
+unmarked runs the takeover, which is always safe: in such a pre-existing group
+it deletes those member-written awards. One a member planted that the takeover
+does not find (no authorship row, or citing the definition by handle) an admin
+can delete with `deleteRecord`.
 
 The group's PDS may be hostile (`group.import` accepts any https PDS), so the
 listing is bounded. Pages are filtered as they arrive, and of each membership
@@ -472,7 +478,8 @@ response (a substring would keep the whole response alive) — the note is
 reduced to the role it names. `retainedBytes` counts what that costs, about
 400 bytes for a typical record, whatever the PDS sends. The
 bounds: `adoptMaxPages` requests, `adoptMaxListed` records listed (any award,
-endorsements included), `adoptMaxRetainedBytes` of kept data, `adoptBudgetMs`,
+endorsements included), `adoptMaxRetainedBytes` of kept data (the records,
+and the cursors kept to spot a repeat), `adoptBudgetMs`,
 a page no larger than requested and a cursor that never repeats. A page refused
 for exceeding `MAX_PDS_RESPONSE_BYTES` (4 MiB, which `PdsAgentPool` applies to
 every response from a group's PDS via `sizeLimitedFetch`) is requested again
@@ -489,17 +496,23 @@ records than the bounds can be marked adopted by an operator; see
 
 **Destroy.** `endMembershipAwardsForDestroy` first marks the group retiring:
 no new flush or sync is scheduled, a queued sync or registration job does
-nothing, and any other flush — queued or running — stops before its next write
-and does not carry on, so it neither holds the destroy up nor publishes a new
+nothing, and any other flush — queued or running — checks before each PDS write
+(the definition's, each award's, the re-put after a swap mismatch), stops, and
+does not carry on, so it neither holds the destroy up nor publishes a new
 award. Then it queues a job that ends every published open row and flushes
 them (`publishedOnly`). The `destroyBudgetMs` deadline starts at the call: the
 queue is usually free once the write in flight finishes, but if it has not
 reached the job by then the job is cancelled, and every PDS call in it is cut
 to the time left. A group whose takeover has not run is left alone, without
 waiting for the queue: it has published nothing, and running the takeover now
-would rewrite the old records it adopts. It returns a
+would rewrite the old records it adopts. A takeover listing still in flight
+then finds the group retiring or gone when it returns and writes nothing — no
+takeover, no back-off, and no reopening of the deleted file (it took its raw
+handle before listing). It returns a
 teardown: `commit()` after the global transaction retires the group (queued
-badge work is dropped), `abort()` if the transaction failed. `abort()` reopens
+badge work is dropped, and its `latestFlush` token with it, so work still
+running for it stops even if the DID is imported again meanwhile), `abort()` if
+the transaction failed. `abort()` reopens
 each row it ended, in batches of 500, with the member's current role — unless
 the row changed since, the member left, or the member left and came back (their
 `added_at` differs: the new membership has its own row). A row a membership

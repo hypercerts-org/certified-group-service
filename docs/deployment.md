@@ -182,7 +182,7 @@ Rotation does not help if an attacker had both the old key and a copy of the dat
 
 ## Membership badge takeover
 
-A group that enters the service through `group.import` is an existing account, and its repo may hold membership awards from an earlier registration of the same account (destroyed, then imported again). Before such a group's first award write, the service lists the award records in its repo and takes over the ones it wrote before (see [Membership badges](api-reference.md#membership-badges)). Groups created by `group.register`, and groups that existed before membership badges, skip this: they cannot hold any.
+A group that enters the service through `group.import` is an existing account, and its repo may hold membership awards from an earlier registration of the same account (destroyed, then imported again). Before such a group's first award write, the service lists the award records in its repo and takes over the ones it wrote before (see [Membership badges](api-reference.md#membership-badges)). Groups created by `group.register` skip this: they cannot hold any. So do groups that existed before membership badges, except those where a member wrote an award record through the repo endpoints before they refused membership awards: their takeover runs once, and deletes those records.
 
 The listing is bounded: at most 10,000 award records of any kind (endorsements count too), 500 requests, 60 seconds, and 4 MiB of kept data. Until it succeeds the group gets no awards, and the service retries it by itself:
 

@@ -899,7 +899,7 @@ Membership badge records are written only by the group service. `app.certified.g
 
 An `app.certified.badge.award` whose `badge.uri` is not a valid at-uri — `AT://…`, no scheme, an empty path segment, a `#fragment` or `?query`, extra segments — is refused with `400 InvalidRequest`: such spellings can parse to the membership definition in some readers.
 
-Each refusal is audit-logged as a denial of the operation, with the collection, record key and reason. An award a member wrote before these refusals existed, and which the service does not manage, can be deleted by an admin with `deleteRecord`; the service also deletes such awards itself when it takes over a re-imported group's awards. Other badge records are unaffected: an app can still create, edit and delete endorsement awards and its own definitions in the group's repo. To change a membership award, change the membership (`role.set`, `member.remove`); to delete one, use `member.remove` with `eraseHistory: true`.
+Each refusal is audit-logged as a denial of the operation, with the collection, record key and reason. An award a member wrote through these endpoints before the refusals existed is deleted by the service itself, when it takes over a re-imported group's awards and — once, before its first award — in a group that predates membership badges and where a member wrote an award record. One it does not find that way (citing the definition by handle, say) can be deleted by an admin with `deleteRecord`. Other badge records are unaffected: an app can still create, edit and delete endorsement awards and its own definitions in the group's repo. To change a membership award, change the membership (`role.set`, `member.remove`); to delete one, use `member.remove` with `eraseHistory: true`.
 
 ---
 
