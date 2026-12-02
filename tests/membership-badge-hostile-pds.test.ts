@@ -120,7 +120,7 @@ describe('membership badges against a misbehaving PDS', () => {
   })
 
   it('tries again once the back-off has passed, and catches up when the PDS behaves', async () => {
-    membershipBadgeLimits.adoptBackoffMs = 0
+    membershipBadgeLimits.adoptBackoffMs = 1
     pds.listRecordsOverride = async () => ({ records: [junk(group, 'a')], cursor: 'same' })
     await importGroup(group)
     // Page 1, then the cursor repeats on page 2.
@@ -128,6 +128,15 @@ describe('membership badges against a misbehaving PDS', () => {
     expect(
       warnings.some((w) => w.obj.reason === 'listRecords returned a repeated or invalid cursor'),
     ).toBe(true)
+
+    // Still misbehaving after the back-off: it doubles.
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    await flushMembershipAwards(ctx, group)
+    expect(listCalls()).toBe(4)
+    expect(
+      warnings.filter((w) => /gave up reading/.test(w.msg)).map((w) => w.obj.retryInMs),
+    ).toEqual([1, 2])
+    await new Promise((resolve) => setTimeout(resolve, 5))
 
     pds.listRecordsOverride = undefined
     expect(await flushMembershipAwards(ctx, group)).toEqual({ written: 1, pending: 0 })

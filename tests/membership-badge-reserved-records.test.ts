@@ -246,6 +246,17 @@ describe('membership badge records are reserved', () => {
       expect(res.body.error).toBe('ReservedRecord')
     })
 
+    it('allows an award whose badge names no URI: it cites no definition', async () => {
+      const res = await app(MEMBER)
+        .post(`/xrpc/${CREATE}`)
+        .send({
+          repo: GROUP,
+          collection: BADGE_AWARD_COLLECTION,
+          record: { ...award(DEF_URI), badge: { cid: 'x' } },
+        })
+      expect(res.status).toBe(200)
+    })
+
     it("allows an award citing another group's membership definition by its DID", async () => {
       const res = await app(MEMBER)
         .post(`/xrpc/${CREATE}`)

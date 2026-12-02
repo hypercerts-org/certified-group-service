@@ -20,10 +20,12 @@ import {
   MEMBERSHIP_BADGE_DEFINITION_RKEY,
   buildDefinitionRecord,
   flushMembershipAwards,
+  highestAwardRole,
   initMembershipBadges,
   membershipBadgeDefinitionUri,
   membershipBadgeLimits,
   membershipBadgeWorkIdle,
+  openAwardRefs,
   plainTextName,
   retryPendingMembershipAwards,
   scheduleMembershipFlush,
@@ -316,6 +318,20 @@ describe('membership badge lifecycle', () => {
       expect(awardOf(BOB)).toHaveLength(0)
       expect(awardOf(ALICE)).toHaveLength(1)
     })
+  })
+
+  it('skips a row that is gone by the time the flush reaches it', async () => {
+    await seedMember(groupDb, ALICE, 'member', OWNER)
+    await seedMember(groupDb, BOB, 'member', OWNER)
+    pds.beforeWrite = async (op, input) => {
+      if (op !== 'putRecord' || input.collection !== BADGE_AWARD_COLLECTION) return
+      pds.beforeWrite = undefined
+      await groupDb.deleteFrom('membership_awards').where('member_did', '=', BOB).execute()
+    }
+    await updateMembershipAwards(ctx, GROUP, { reconcile: [ALICE, BOB] })
+    await membershipBadgeWorkIdle()
+    expect(awardOf(ALICE)).toHaveLength(1)
+    expect(awardOf(BOB)).toHaveLength(0)
   })
 
   describe('the definition', () => {
@@ -646,6 +662,32 @@ describe('membership badge lifecycle', () => {
       expect((await remove(ADMIN, ALICE, true)).status).toBe(404)
     })
 
+    it('highestAwardRole: the highest role over unerased rows, an unknown role as member', async () => {
+      const row = (rkey: string, did: string, role: string, erased = 0) =>
+        groupDb
+          .insertInto('membership_awards')
+          .values({
+            rkey,
+            member_did: did,
+            role,
+            valid_from: '2025-01-01T00:00:00.000Z',
+            valid_until: '2025-02-01T00:00:00.000Z',
+            created_at: '2025-01-01T00:00:00.000Z',
+            revision: 1,
+            synced_revision: 1,
+            erased,
+          })
+          .execute()
+      await row('3kaaaaaaaaa2a', 'did:plc:x', 'admin')
+      await row('3kaaaaaaaaa2b', 'did:plc:x', 'member')
+      await row('3kaaaaaaaaa2c', 'did:plc:x', 'owner', 1)
+      await row('3kaaaaaaaaa2d', 'did:plc:y', 'something-else')
+      expect(await highestAwardRole(groupDb, 'did:plc:x')).toBe('admin')
+      expect(await highestAwardRole(groupDb, 'did:plc:y')).toBe('member')
+      expect(await highestAwardRole(groupDb, 'did:plc:none')).toBeNull()
+      expect(await openAwardRefs(groupDb, GROUP, [])).toEqual(new Map())
+    })
+
     it('an admin cannot erase the history of a former admin; the owner can', async () => {
       await seedMember(groupDb, BOB, 'admin', OWNER)
       await updateMembershipAwards(ctx, GROUP, { reconcile: [BOB] })
@@ -926,6 +968,66 @@ describe('membership badge lifecycle', () => {
       expect(res.status).toBe(200)
       expect(Date.now() - started).toBeLessThan(300)
       expect(warnings.some((w) => /before its badge queue was free/.test(w.msg))).toBe(true)
+    })
+
+    it('stops writing ends at its deadline once it has started', async () => {
+      membershipBadgeLimits.destroyBudgetMs = 60
+      for (let i = 0; i < 10; i++) {
+        await seedMember(groupDb, `did:plc:p${i}`, 'member', OWNER)
+      }
+      await updateMembershipAwards(ctx, doomed, {
+        reconcile: Array.from({ length: 10 }, (_, i) => `did:plc:p${i}`),
+      })
+      await membershipBadgeWorkIdle()
+      pds.beforeWrite = async () => {
+        await new Promise((resolve) => setTimeout(resolve, 25))
+      }
+      const started = Date.now()
+      const res = await app(OWNER, doomed).post(`/xrpc/${DESTROY}`)
+      expect(res.status).toBe(200)
+      expect(Date.now() - started).toBeLessThan(400)
+      const open = awards(doomed).filter((a) => !a.value.validUntil)
+      expect(open.length).toBeGreaterThan(0)
+      expect(open.length).toBeLessThan(12)
+    })
+
+    it('a failed destroy that cannot reopen its awards logs it and carries on', async () => {
+      const errors: string[] = []
+      const failingGlobal = new Proxy(globalDb, {
+        get(target, key) {
+          if (key === 'transaction') {
+            return () => ({
+              execute: async () => {
+                // The reopen will find no table to update.
+                await groupDb.schema.alterTable('membership_awards').renameTo('gone').execute()
+                throw new Error('SQLITE_BUSY')
+              },
+            })
+          }
+          const value = (target as unknown as Record<string | symbol, unknown>)[key]
+          return typeof value === 'function'
+            ? (value as (...a: unknown[]) => unknown).bind(target)
+            : value
+        },
+      })
+      const res = await request(
+        createTestApp(
+          {
+            ...ctx,
+            globalDb: failingGlobal,
+            logger: {
+              ...ctx.logger,
+              error: (_obj: unknown, msg: string) => errors.push(msg),
+            } as unknown as AppContext['logger'],
+            authVerifier: mockAuth(OWNER, doomed),
+          },
+          groupDestroyHandler,
+        ),
+      ).post(`/xrpc/${DESTROY}`)
+      expect(res.status).toBe(500)
+      await membershipBadgeWorkIdle()
+      expect(errors).toContain('membership badge: could not reopen awards after a failed destroy')
+      await groupDb.schema.alterTable('gone').renameTo('membership_awards').execute()
     })
 
     it('a destroy that cannot even read its awards still succeeds', async () => {
