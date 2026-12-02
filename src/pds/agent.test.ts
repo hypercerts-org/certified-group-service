@@ -1,6 +1,7 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { XRPCError } from '@atproto/xrpc'
-import { PdsAgentPool } from './agent.js'
+import { MAX_PDS_RESPONSE_BYTES, PdsAgentPool } from './agent.js'
+import { encrypt } from './credentials.js'
 import type { Agent } from '@atproto/api'
 
 // Minimal fake db — get() is always mocked so _login() never runs
@@ -92,5 +93,44 @@ describe('PdsAgentPool.withAgent', () => {
 
     expect(invalidateSpy).toHaveBeenCalledWith('did:example:5')
     expect(getSpy).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('PdsAgentPool responses', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it("refuses a response from the group's PDS larger than MAX_PDS_RESPONSE_BYTES", async () => {
+    const key = Buffer.alloc(32, 7)
+    const db = {
+      selectFrom: () => ({
+        select: () => ({
+          where: () => ({
+            executeTakeFirstOrThrow: async () => ({
+              pds_url: 'https://pds.example.com',
+              encrypted_app_password: encrypt('app-pass', key),
+            }),
+          }),
+        }),
+      }),
+    } as never
+    const session = {
+      did: 'did:plc:group',
+      handle: 'group.example.com',
+      accessJwt: 'a',
+      refreshJwt: 'r',
+      padding: 'x'.repeat(MAX_PDS_RESPONSE_BYTES),
+    }
+    const fetch = vi.fn(
+      async () =>
+        new Response(JSON.stringify(session), { headers: { 'content-type': 'application/json' } }),
+    )
+    vi.stubGlobal('fetch', fetch)
+
+    await expect(new PdsAgentPool(db, key).get('did:plc:group')).rejects.toThrow(
+      /exceeded 4194304 bytes/,
+    )
+    expect(fetch).toHaveBeenCalled()
   })
 })

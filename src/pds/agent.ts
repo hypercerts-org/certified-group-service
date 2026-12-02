@@ -1,10 +1,19 @@
 import { Agent, AtpAgent } from '@atproto/api'
 import { XRPCError, ResponseType } from '@atproto/xrpc'
 import { decrypt } from './credentials.js'
+import { sizeLimitedFetch } from './limited-fetch.js'
 import type { Kysely } from 'kysely'
 import type { GlobalDatabase } from '../db/schema.js'
 
 const EXPIRED_TOKEN_ERROR = 'ExpiredToken'
+
+/**
+ * Largest response the service accepts from a group's PDS. Every call the pool
+ * makes is a record write, a blob upload or a membership badge read, all far
+ * smaller; the cap keeps a hostile PDS from making the process buffer without
+ * bound.
+ */
+export const MAX_PDS_RESPONSE_BYTES = 4 * 1024 * 1024
 
 export class PdsAgentPool {
   private agents = new Map<string, Agent>()
@@ -47,7 +56,10 @@ export class PdsAgentPool {
 
     const appPassword = decrypt(group.encrypted_app_password, this.encryptionKey)
 
-    const agent = new AtpAgent({ service: group.pds_url })
+    const agent = new AtpAgent({
+      service: group.pds_url,
+      fetch: sizeLimitedFetch(MAX_PDS_RESPONSE_BYTES),
+    })
     await agent.login({
       identifier: groupDid,
       password: appPassword,
