@@ -4,7 +4,10 @@ import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createHash } from 'node:crypto'
-import { sql } from 'kysely'
+import { promises as fs } from 'node:fs'
+import { dirname } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { sql, Migrator, FileMigrationProvider } from 'kysely'
 import { openSqliteDb } from '../src/db/sqlite.js'
 import { GroupDbPool } from '../src/db/group-db-pool.js'
 import { runGlobalMigrations, runGroupMigrations } from '../src/db/migrate.js'
@@ -173,6 +176,76 @@ describe('migrations', () => {
     expect(row.last_used_at).toBeNull()
     expect(row.revoked_at).toBeNull()
 
+    await db.destroy()
+  })
+
+  it('migration 006 allows one open membership award per member, any number of ended ones', async () => {
+    const { db } = await createTestGroupDb()
+    const award = (rkey: string, validUntil: string | null) =>
+      db
+        .insertInto('membership_awards')
+        .values({
+          rkey,
+          member_did: 'did:plc:alice',
+          role: 'member',
+          valid_from: '2026-01-01T00:00:00.000Z',
+          valid_until: validUntil,
+          created_at: '2026-01-01T00:00:00.000Z',
+        })
+        .execute()
+
+    await award('3aaaaaaaaaaa2', '2026-02-01T00:00:00.000Z')
+    await award('3aaaaaaaaaaa3', '2026-03-01T00:00:00.000Z')
+    await award('3aaaaaaaaaaa4', null)
+    await expect(award('3aaaaaaaaaaa5', null)).rejects.toThrow(/UNIQUE constraint failed/)
+
+    const [row] = await db
+      .selectFrom('membership_awards')
+      .selectAll()
+      .where('rkey', '=', '3aaaaaaaaaaa4')
+      .execute()
+    expect(row).toMatchObject({ revision: 1, synced_revision: null, erased: 0, cid: null })
+
+    // group_settings is pinned to a single row with defaults.
+    await db.insertInto('group_settings').values({ id: 1 }).execute()
+    const settings = await db.selectFrom('group_settings').selectAll().executeTakeFirstOrThrow()
+    expect(settings.membership_visibility).toBe('public')
+    expect(settings.membership_badge_definition_cid).toBeNull()
+    await expect(db.insertInto('group_settings').values({ id: 2 }).execute()).rejects.toThrow(
+      /CHECK constraint failed/,
+    )
+
+    await db.destroy()
+  })
+
+  it('migration 006 down() drops its tables', async () => {
+    const { db } = await createTestGroupDb()
+    // Through the same file provider runGroupMigrations uses, so the migration
+    // module is loaded (and covered) once, not twice under different loaders.
+    const migrator = new Migrator({
+      db,
+      provider: new FileMigrationProvider({
+        fs,
+        path: { join },
+        migrationFolder: join(
+          dirname(fileURLToPath(import.meta.url)),
+          '../src/db/migrations/group',
+        ),
+      }),
+    })
+    const { error, results } = await migrator.migrateTo('005_pending_ownership_transfer')
+    expect(error).toBeUndefined()
+    expect(results).toContainEqual({
+      migrationName: '006_membership_badges',
+      direction: 'Down',
+      status: 'Success',
+    })
+    await expect(db.selectFrom('membership_awards').selectAll().execute()).rejects.toThrow(
+      /no such table/,
+    )
+    await expect(db.selectFrom('group_settings').selectAll().execute()).rejects.toThrow(
+      /no such table/,
+    )
     await db.destroy()
   })
 

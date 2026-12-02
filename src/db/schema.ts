@@ -14,6 +14,8 @@ export interface GroupDatabase {
   group_audit_log: GroupAuditLogTable
   group_api_keys: GroupApiKeysTable
   pending_ownership_transfer: PendingOwnershipTransferTable
+  group_settings: GroupSettingsTable
+  membership_awards: MembershipAwardsTable
 }
 
 interface GroupsTable {
@@ -80,4 +82,24 @@ interface PendingOwnershipTransferTable {
   recipient_did: string
   created_at: Generated<string>
   expires_at: string
+}
+
+interface GroupSettingsTable {
+  id: Generated<number> // always 1 — pinned single row (see migration 006)
+  membership_visibility: Generated<string>
+  membership_badge_definition_cid: string | null
+  updated_at: Generated<string>
+}
+
+interface MembershipAwardsTable {
+  rkey: string // TID of the app.certified.badge.award record
+  member_did: string
+  role: string
+  valid_from: string // ISO 8601
+  valid_until: string | null // ISO 8601; null while the membership is open
+  created_at: string // ISO 8601
+  cid: string | null // CID of the last version written to the PDS
+  revision: Generated<number>
+  synced_revision: number | null
+  erased: Generated<number> // 0 | 1
 }
