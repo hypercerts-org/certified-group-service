@@ -67,6 +67,11 @@ describe('lxmForOperation', () => {
     expect(lxmForOperation('role.set')).toBe('app.certified.group.role.set')
   })
 
+  it('maps the group settings operations', () => {
+    expect(lxmForOperation('settings.get')).toBe('app.certified.group.settings.get')
+    expect(lxmForOperation('settings.set')).toBe('app.certified.group.settings.set')
+  })
+
   it('returns undefined for operations not reachable by a key', () => {
     expect(lxmForOperation('createRecord')).toBeUndefined()
     expect(lxmForOperation('group.destroy')).toBeUndefined()
@@ -178,6 +183,14 @@ describe('validateScopesAllowedForRole', () => {
     expect(adminResult.ok).toBe(false)
     if (!adminResult.ok) expect(adminResult.reason).toContain('ownershipTransfer.propose')
     expect(validateScopesAllowedForRole([proposeScope], 'owner')).toEqual({ ok: true })
+  })
+
+  it('lets any member mint settings.get but only an admin mint settings.set', () => {
+    const getScope = scopeNeededFor('settings.get', SERVICE_DID)!
+    const setScope = scopeNeededFor('settings.set', SERVICE_DID)!
+    expect(validateScopesAllowedForRole([getScope], 'member')).toEqual({ ok: true })
+    expect(validateScopesAllowedForRole([setScope], 'member').ok).toBe(false)
+    expect(validateScopesAllowedForRole([setScope], 'admin')).toEqual({ ok: true })
   })
 
   it('allows blob scopes for members', () => {

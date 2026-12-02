@@ -10,3 +10,5 @@ demo/
 tmp/
 # Gherkin feature files — prettier has no .feature parser
 *.feature
+# Lexicons vendored verbatim from hypercerts-lexicon; keep byte-identical to upstream
+tests/fixtures/hypercerts-lexicon/

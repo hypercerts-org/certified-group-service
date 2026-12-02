@@ -1,0 +1,129 @@
+import * as dagCbor from '@ipld/dag-cbor'
+import { CID } from 'multiformats/cid'
+import { sha256 } from 'multiformats/hashes/sha2'
+import { XRPCError } from '@atproto/xrpc'
+import type { AppContext } from '../../src/context.js'
+
+export type FakePdsOp = 'getRecord' | 'putRecord' | 'deleteRecord' | 'createRecord'
+
+interface StoredRecord {
+  cid: string
+  value: Record<string, unknown>
+}
+
+interface RecordInput {
+  repo: string
+  collection: string
+  rkey?: string
+  record?: Record<string, unknown>
+}
+
+/** Real dag-cbor CID of a record, as a PDS would compute it. */
+export function cidFor(record: Record<string, unknown>): string {
+  const bytes = dagCbor.encode(record)
+  // sha256.digest is synchronous for the node implementation.
+  const digest = sha256.digest(bytes) as Awaited<ReturnType<typeof sha256.digest>>
+  return CID.create(1, dagCbor.code, digest).toString()
+}
+
+/**
+ * An in-memory stand-in for a group's PDS: the `com.atproto.repo` record methods
+ * the group service calls, over a Map, with real CIDs. Tests read back what the
+ * service wrote and can make any operation fail.
+ */
+export class FakePds {
+  readonly records = new Map<string, StoredRecord>()
+  readonly calls: Array<{ op: FakePdsOp; collection: string; rkey?: string }> = []
+  /** Operations that throw a 502 until removed from the set. */
+  readonly failing = new Set<FakePdsOp>()
+  /** Finer-grained failure: throw a 502 for any call this returns true for. */
+  failWhen?: (op: FakePdsOp, input: RecordInput) => boolean
+  /** Runs inside a write before it is applied (for interleaving tests). */
+  beforeWrite?: (op: FakePdsOp, input: RecordInput) => Promise<void> | void
+  private nextRkey = 0
+
+  private key(repo: string, collection: string, rkey: string): string {
+    return `${repo}/${collection}/${rkey}`
+  }
+
+  private async enter(op: FakePdsOp, input: RecordInput): Promise<void> {
+    this.calls.push({ op, collection: input.collection, rkey: input.rkey })
+    if (this.failing.has(op) || this.failWhen?.(op, input)) {
+      throw new XRPCError(502, 'UpstreamFailure', `fake PDS: ${op} failed`)
+    }
+    if (op !== 'getRecord') await this.beforeWrite?.(op, input)
+  }
+
+  /** The stored record value at collection/rkey, or undefined. */
+  get(collection: string, rkey: string, repo = 'did:plc:testgroup') {
+    return this.records.get(this.key(repo, collection, rkey))
+  }
+
+  /** All stored records of a collection, as { rkey, cid, value }. */
+  list(collection: string, repo = 'did:plc:testgroup') {
+    const prefix = `${repo}/${collection}/`
+    return [...this.records.entries()]
+      .filter(([k]) => k.startsWith(prefix))
+      .map(([k, v]) => ({ rkey: k.slice(prefix.length), ...v }))
+  }
+
+  /** Seed a record directly, as if written earlier. Returns its CID. */
+  put(
+    collection: string,
+    rkey: string,
+    value: Record<string, unknown>,
+    repo = 'did:plc:testgroup',
+  ) {
+    const cid = cidFor(value)
+    this.records.set(this.key(repo, collection, rkey), { cid, value })
+    return cid
+  }
+
+  writes(op?: FakePdsOp) {
+    return this.calls.filter((c) => (op ? c.op === op : c.op !== 'getRecord'))
+  }
+
+  agent() {
+    const repo = {
+      getRecord: async (input: { repo: string; collection: string; rkey: string }) => {
+        await this.enter('getRecord', input)
+        const found = this.records.get(this.key(input.repo, input.collection, input.rkey))
+        if (!found) throw new XRPCError(400, 'RecordNotFound', 'Could not locate record')
+        return {
+          data: {
+            uri: `at://${input.repo}/${input.collection}/${input.rkey}`,
+            cid: found.cid,
+            value: found.value,
+          },
+        }
+      },
+      putRecord: async (input: RecordInput & { rkey: string; record: Record<string, unknown> }) => {
+        await this.enter('putRecord', input)
+        const cid = this.put(input.collection, input.rkey, input.record, input.repo)
+        return { data: { uri: `at://${input.repo}/${input.collection}/${input.rkey}`, cid } }
+      },
+      createRecord: async (input: RecordInput & { record: Record<string, unknown> }) => {
+        const rkey = input.rkey ?? `fake${this.nextRkey++}`
+        await this.enter('createRecord', { ...input, rkey })
+        const cid = this.put(input.collection, rkey, input.record, input.repo)
+        return { data: { uri: `at://${input.repo}/${input.collection}/${rkey}`, cid } }
+      },
+      deleteRecord: async (input: RecordInput & { rkey: string }) => {
+        await this.enter('deleteRecord', input)
+        this.records.delete(this.key(input.repo, input.collection, input.rkey))
+        return { data: {} }
+      },
+    }
+    return { com: { atproto: { repo } } }
+  }
+
+  /** A PdsAgentPool stand-in whose agent is this fake. */
+  pool(): AppContext['pdsAgents'] {
+    return {
+      withAgent: async <T>(_did: string, fn: (agent: never) => Promise<T>) =>
+        fn(this.agent() as never),
+      get: async () => this.agent(),
+      invalidate: () => {},
+    } as unknown as AppContext['pdsAgents']
+  }
+}
