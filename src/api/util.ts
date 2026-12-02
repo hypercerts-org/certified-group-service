@@ -93,10 +93,7 @@ export async function resolveGroupDid(
   throw new XRPCError(400, 'Missing repo', 'InvalidRequest')
 }
 
-/** Convert a SQLite DATETIME string (no timezone) to ISO 8601. */
-export function sqliteToIso(timestamp: string): string {
-  return new Date(timestamp + 'Z').toISOString()
-}
+export { sqliteToIso } from '../db/timestamps.js'
 
 export function encodeCursor(payload: string): string {
   return Buffer.from(payload).toString('base64')

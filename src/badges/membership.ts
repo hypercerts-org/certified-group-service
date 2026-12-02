@@ -37,7 +37,7 @@ import { ROLE_HIERARCHY, type Operation, type Role } from '../rbac/permissions.j
 // for one group runs one job at a time, so two jobs never write the
 // definition or the same award concurrently.
 import { PerGroupQueue } from '../per-group-queue.js'
-import { sqliteToIso } from '../api/util.js'
+import { sqliteToIso } from '../db/timestamps.js'
 
 export const MEMBERSHIP_VISIBILITIES = ['public', 'memberChoice', 'none'] as const
 export type MembershipVisibility = (typeof MEMBERSHIP_VISIBILITIES)[number]
