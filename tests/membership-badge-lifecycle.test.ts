@@ -344,6 +344,28 @@ describe('membership badge lifecycle', () => {
       }
     })
 
+    it('is read once, when no CID is cached; flushes after that never read it', async () => {
+      await seedMember(groupDb, ALICE, 'member', OWNER)
+      await seedMember(groupDb, BOB, 'member', OWNER)
+      const definitionReads = () =>
+        pds.calls.filter(
+          (c) => c.op === 'getRecord' && c.collection === BADGE_DEFINITION_COLLECTION,
+        ).length
+
+      await updateMembershipAwards(ctx, GROUP, { reconcile: [OWNER, ADMIN, ALICE] })
+      await membershipBadgeWorkIdle()
+      expect(awards()).toHaveLength(3)
+      expect(definitionReads()).toBe(1)
+
+      await updateMembershipAwards(ctx, GROUP, { reconcile: [BOB] })
+      await membershipBadgeWorkIdle()
+      await app(ADMIN).post(`/xrpc/${REMOVE}`).send({ memberDid: ALICE })
+      await membershipBadgeWorkIdle()
+      expect(awardOf(BOB)).toHaveLength(1)
+      expect(awardOf(ALICE)[0].value.validUntil).toBeDefined()
+      expect(definitionReads()).toBe(1)
+    })
+
     it('is re-verified by a sync: a replaced definition is rewritten and every award re-cites it', async () => {
       membershipBadgeLimits.definitionVerifyIntervalMs = 0
       await syncMembershipAwards(ctx, GROUP)

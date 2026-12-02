@@ -149,8 +149,9 @@ operations so one completes before the next begins. It is an in-process promise 
 per-group SQLite model; identity and handle resolution stay outside it so no
 network call is made while it is held.
 
-[Membership badge](#membership-badges) writes use a second, separate instance of
-the same queue: each group's badge work (flushes, definition checks, re-import
+`OwnershipLock` is a `PerGroupQueue` (`src/per-group-queue.ts`).
+[Membership badge](#membership-badges) writes use a second, separate
+`PerGroupQueue`: each group's badge work (flushes, definition checks, re-import
 takeover) runs one job at a time, so two jobs never write the same award
 concurrently. A membership handler commits its SQLite change first and only then
 enqueues a flush, without waiting for it; the queue never holds a membership

@@ -36,7 +36,8 @@ import { ROLE_HIERARCHY, type Operation, type Role } from '../rbac/permissions.j
 // A generic per-group promise queue, reused under its own instance: badge work
 // for one group runs one job at a time, so two jobs never write the
 // definition or the same award concurrently.
-import { OwnershipLock as PerGroupQueue } from '../transfer/ownership-lock.js'
+import { PerGroupQueue } from '../per-group-queue.js'
+import { sqliteToIso } from '../api/util.js'
 
 export const MEMBERSHIP_VISIBILITIES = ['public', 'memberChoice', 'none'] as const
 export type MembershipVisibility = (typeof MEMBERSHIP_VISIBILITIES)[number]
@@ -248,10 +249,6 @@ async function storeDefinitionCid(groupDb: Kysely<GroupDatabase>, cid: string): 
 }
 
 // --- local award state ------------------------------------------------------
-
-function sqliteToIso(timestamp: string): string {
-  return new Date(timestamp + 'Z').toISOString()
-}
 
 const PENDING_ROW = sql<boolean>`(erased = 1 OR synced_revision IS NULL OR synced_revision < revision)`
 
@@ -1081,20 +1078,6 @@ async function flushLocked(
 }
 
 // --- entry points -------------------------------------------------------------
-
-/**
- * Write (or adopt) the group's membership badge definition and cache its CID.
- * Waits for the group's queue. Throws if the PDS cannot be reached.
- */
-export async function ensureMembershipBadgeDefinition(
-  ctx: AppContext,
-  groupDid: string,
-  opts: { handle?: string; verify?: boolean } = {},
-): Promise<StrongRef> {
-  return runOnQueue(groupDid, () =>
-    ensureDefinitionLocked(ctx, groupDid, ctx.groupDbs.get(groupDid), opts),
-  )
-}
 
 /**
  * Flush the group's pending awards now and wait for it (after any queued work).

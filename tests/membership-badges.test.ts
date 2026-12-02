@@ -32,7 +32,6 @@ import {
   MEMBERSHIP_BADGE_DEFINITION_RKEY,
   buildAwardRecord,
   buildDefinitionRecord,
-  ensureMembershipBadgeDefinition,
   flushMembershipAwards,
   getMembershipVisibility,
   membershipBadgeDefinitionUri,
@@ -688,7 +687,8 @@ describe('membership badges', () => {
           },
         },
       } as unknown as AppContext['idResolver']
-      await ensureMembershipBadgeDefinition({ ...ctx, idResolver }, GROUP)
+      await updateMembershipAwards({ ...ctx, idResolver }, GROUP, { reconcile: [OWNER] })
+      await membershipBadgeWorkIdle()
       const def = pds.get(BADGE_DEFINITION_COLLECTION, MEMBERSHIP_BADGE_DEFINITION_RKEY)!
       expect(def.value.description).toBe(`Member of ${GROUP}.`)
     })
@@ -697,7 +697,8 @@ describe('membership badges', () => {
       const idResolver = {
         did: { resolveAtprotoData: async (did: string) => ({ did, handle: undefined }) },
       } as unknown as AppContext['idResolver']
-      await ensureMembershipBadgeDefinition({ ...ctx, idResolver }, GROUP)
+      await updateMembershipAwards({ ...ctx, idResolver }, GROUP, { reconcile: [OWNER] })
+      await membershipBadgeWorkIdle()
       const def = pds.get(BADGE_DEFINITION_COLLECTION, MEMBERSHIP_BADGE_DEFINITION_RKEY)!
       expect(def.value.description).toBe(`Member of ${GROUP}.`)
     })
