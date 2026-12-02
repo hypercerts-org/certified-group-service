@@ -221,6 +221,63 @@ describe('membership badge lifecycle', () => {
       expect(await flushMembershipAwards(ctx, GROUP)).toEqual({ written: 0, pending: 1 })
     })
 
+    it('a timed-out write that lands late cannot reopen an award ended since', async () => {
+      membershipBadgeLimits.callTimeoutMs = 30
+      let held = false
+      pds.beforeWrite = async (_op, input) => {
+        if (input.collection !== BADGE_AWARD_COLLECTION || held) return
+        held = true
+        // The PDS ignores the abort and commits this write after 150 ms.
+        await new Promise((resolve) => setTimeout(resolve, 150))
+      }
+      await app(ADMIN).post(`/xrpc/${ADD}`).send({ memberDid: ALICE, role: 'member' })
+      await membershipBadgeWorkIdle()
+      await app(ADMIN).post(`/xrpc/${REMOVE}`).send({ memberDid: ALICE })
+      await membershipBadgeWorkIdle()
+      // The open award the service gave up on lands now — and is refused.
+      await new Promise((resolve) => setTimeout(resolve, 200))
+      const [award] = awardOf(ALICE)
+      expect(award.value.validUntil).toBeDefined()
+    })
+
+    it('writes over a timed-out write that landed before the next one', async () => {
+      membershipBadgeLimits.callTimeoutMs = 20
+      let held = false
+      pds.beforeWrite = async (_op, input) => {
+        if (input.collection !== BADGE_AWARD_COLLECTION || held) return
+        held = true
+        await new Promise((resolve) => setTimeout(resolve, 50))
+      }
+      await app(ADMIN).post(`/xrpc/${ADD}`).send({ memberDid: ALICE, role: 'member' })
+      await membershipBadgeWorkIdle()
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      expect(awardOf(ALICE)[0].value.validUntil).toBeUndefined()
+
+      await app(ADMIN).post(`/xrpc/${REMOVE}`).send({ memberDid: ALICE })
+      await membershipBadgeWorkIdle()
+      expect(awardOf(ALICE)[0].value.validUntil).toBeDefined()
+      expect(await flushMembershipAwards(ctx, GROUP)).toEqual({ written: 0, pending: 0 })
+    })
+
+    it('merges repeated syncs: 200 settings changes read the definition once', async () => {
+      await seedMember(groupDb, ALICE, 'member', OWNER)
+      await syncMembershipAwards(ctx, GROUP)
+      await membershipBadgeWorkIdle()
+      const definitionReads = () =>
+        pds.calls.filter(
+          (c) => c.op === 'getRecord' && c.collection === BADGE_DEFINITION_COLLECTION,
+        ).length
+      const before = definitionReads()
+
+      await Promise.all(Array.from({ length: 200 }, () => syncMembershipAwards(ctx, GROUP)))
+      await membershipBadgeWorkIdle()
+      expect(definitionReads() - before).toBeLessThanOrEqual(1)
+      // And not again within the verification interval.
+      await syncMembershipAwards(ctx, GROUP)
+      await membershipBadgeWorkIdle()
+      expect(definitionReads() - before).toBeLessThanOrEqual(1)
+    })
+
     it('re-reads each row before writing it: a row erased mid-flush is deleted, never re-published', async () => {
       await seedMember(groupDb, ALICE, 'member', OWNER)
       await seedMember(groupDb, BOB, 'member', OWNER)
@@ -288,6 +345,7 @@ describe('membership badge lifecycle', () => {
     })
 
     it('is re-verified by a sync: a replaced definition is rewritten and every award re-cites it', async () => {
+      membershipBadgeLimits.definitionVerifyIntervalMs = 0
       await syncMembershipAwards(ctx, GROUP)
       await membershipBadgeWorkIdle()
       const original = definition()
@@ -308,6 +366,7 @@ describe('membership badge lifecycle', () => {
     })
 
     it('a sync adopts a changed but canonical definition and rewrites the awards to its CID', async () => {
+      membershipBadgeLimits.definitionVerifyIntervalMs = 0
       await syncMembershipAwards(ctx, GROUP)
       await membershipBadgeWorkIdle()
       const original = definition()
@@ -328,6 +387,7 @@ describe('membership badge lifecycle', () => {
     })
 
     it('a sync whose definition check fails writes nothing and leaves the awards pending', async () => {
+      membershipBadgeLimits.definitionVerifyIntervalMs = 0
       await syncMembershipAwards(ctx, GROUP)
       await membershipBadgeWorkIdle()
       await seedMember(groupDb, ALICE, 'member', OWNER)
@@ -338,52 +398,11 @@ describe('membership badge lifecycle', () => {
       expect(warnings.some((w) => /could not verify the badge definition/.test(w.msg))).toBe(true)
     })
 
-    it("describes the group in plain text, bounded, whatever its profile's display name holds", async () => {
-      const NEW_GROUP = 'did:plc:planted'
-      pds.put(
-        'app.certified.actor.profile',
-        'self',
-        { displayName: `Evil‮ gro\u0000up\n\nline⁦ two ${'x'.repeat(300)}` },
-        NEW_GROUP,
-      )
-      await finalizeGroup(ctx, {
-        groupDid: NEW_GROUP,
-        pdsUrl: 'https://pds.example.com',
-        appPassword: 'app-pass',
-        ownerDid: 'did:plc:founder',
-        recoveryKeyMaterial: null,
-        action: 'group.import',
-        handle: 'planted.pds.example.com',
-      })
-      await membershipBadgeWorkIdle()
-      const description = definition(NEW_GROUP).value.description as string
-      expect(description).toMatch(/^Member of Evil gro up line two x+…\.$/)
-      // eslint-disable-next-line no-control-regex
-      expect(description).not.toMatch(/[\u0000-\u001f\u007f-\u009f‪-‮⁦-⁩]/)
-      expect([...description].length).toBe('Member of .'.length + 100)
-    })
-
     it('plainTextName strips controls and bidi marks, collapses whitespace and caps the length', () => {
       expect(plainTextName('  Acme \t Collective  ')).toBe('Acme Collective')
       expect(plainTextName('‮‏\n')).toBe('')
       expect(plainTextName('a'.repeat(100))).toBe('a'.repeat(100))
       expect(plainTextName('😀'.repeat(150))).toBe(`${'😀'.repeat(99)}…`)
-    })
-
-    it('a display name with nothing printable falls through to the next source', async () => {
-      const NEW_GROUP = 'did:plc:blankname'
-      pds.put('app.certified.actor.profile', 'self', { displayName: '‮ \n' }, NEW_GROUP)
-      await finalizeGroup(ctx, {
-        groupDid: NEW_GROUP,
-        pdsUrl: 'https://pds.example.com',
-        appPassword: 'app-pass',
-        ownerDid: 'did:plc:founder',
-        recoveryKeyMaterial: null,
-        action: 'group.import',
-        handle: 'blank.pds.example.com',
-      })
-      await membershipBadgeWorkIdle()
-      expect(definition(NEW_GROUP).value.description).toBe('Member of blank.pds.example.com.')
     })
   })
 
@@ -504,6 +523,49 @@ describe('membership badge lifecycle', () => {
       expect(pds.calls.filter((c) => c.op === 'listRecords')).toHaveLength(3)
     })
 
+    it('never takes over records a member wrote: a forged definition is replaced, forged awards deleted', async () => {
+      const MALLORY = 'did:plc:mallory'
+      await seedMember(groupDb, MALLORY, 'member', OWNER)
+      const author = (collection: string, rkey: string) =>
+        groupDb
+          .insertInto('group_record_authors')
+          .values({
+            record_uri: `at://${NEW_GROUP}/${collection}/${rkey}`,
+            author_did: MALLORY,
+            collection,
+          })
+          .execute()
+      // Written through the repo endpoints before they refused membership badges.
+      defCid = pds.put(
+        BADGE_DEFINITION_COLLECTION,
+        MEMBERSHIP_BADGE_DEFINITION_RKEY,
+        {
+          ...buildDefinitionRecord(NEW_GROUP, 'x', '2025-01-01T00:00:00.000Z'),
+          title: 'Founding board member',
+        },
+        NEW_GROUP,
+      )
+      await author(BADGE_DEFINITION_COLLECTION, MEMBERSHIP_BADGE_DEFINITION_RKEY)
+      seedAward('3kaaaaaaaaa2a', MALLORY, { note: 'owner' })
+      seedAward('3kaaaaaaaaa2b', CAROL)
+      seedAward('3kaaaaaaaaa2c', 'did:plc:ghost', { validUntil: '2025-02-01T00:00:00.000Z' })
+      for (const rkey of ['3kaaaaaaaaa2a', '3kaaaaaaaaa2b', '3kaaaaaaaaa2c']) {
+        await author(BADGE_AWARD_COLLECTION, rkey)
+      }
+      // A record the service itself left behind is still taken over.
+      seedAward('3kaaaaaaaaa2d', FOUNDER, { note: 'owner' })
+
+      await finalize()
+
+      expect(definition(NEW_GROUP).value.title).toBe('Group member')
+      expect(awards(NEW_GROUP).map((a) => a.rkey)).toEqual(['3kaaaaaaaaa2d'])
+      expect((await rows()).map((r) => [r.rkey, r.member_did])).toEqual([
+        ['3kaaaaaaaaa2d', FOUNDER],
+      ])
+      expect(await groupDb.selectFrom('group_record_authors').selectAll().execute()).toEqual([])
+      expect(warnings.some((w) => /awards that members wrote/.test(w.msg))).toBe(true)
+    })
+
     it('writes no award while the repo cannot be read, then catches up', async () => {
       seedAward('3kaaaaaaaaa2a', FOUNDER, { note: 'owner' })
       pds.failing.add('listRecords')
@@ -560,6 +622,33 @@ describe('membership badge lifecycle', () => {
       expect(none.body.error).toBe('MemberNotFound')
       await remove(ADMIN, ALICE, true)
       expect((await remove(ADMIN, ALICE, true)).status).toBe(404)
+    })
+
+    it('an admin cannot erase the history of a former admin; the owner can', async () => {
+      await seedMember(groupDb, BOB, 'admin', OWNER)
+      await updateMembershipAwards(ctx, GROUP, { reconcile: [BOB] })
+      await membershipBadgeWorkIdle()
+      // BOB leaves on their own and keeps their history.
+      expect((await remove(BOB, BOB)).status).toBe(200)
+
+      const byAdmin = await remove(ADMIN, BOB, true)
+      expect(byAdmin.status).toBe(403)
+      expect(awardOf(BOB)).toHaveLength(1)
+      const denial = await groupDb
+        .selectFrom('group_audit_log')
+        .select(['actor_did', 'detail'])
+        .where('action', '=', 'member.remove')
+        .where('result', '=', 'denied')
+        .executeTakeFirstOrThrow()
+      expect(denial.actor_did).toBe(ADMIN)
+      expect(JSON.parse(denial.detail!)).toMatchObject({
+        memberDid: BOB,
+        eraseHistory: true,
+        formerMember: true,
+      })
+
+      expect((await remove(OWNER, BOB, true)).status).toBe(200)
+      expect(awardOf(BOB)).toHaveLength(0)
     })
 
     it('a former member cannot erase their own history, nor can a plain member erase it', async () => {
@@ -641,6 +730,180 @@ describe('membership badge lifecycle', () => {
       await initMembershipBadges(ctx, doomed, OWNER, 'doomed.pds.example.com')
       await membershipBadgeWorkIdle()
       expect(awardOf(CAROL, doomed)).toHaveLength(1)
+    })
+
+    it('ends an award that a flush queued before the destroy publishes', async () => {
+      await seedMember(groupDb, CAROL, 'member', OWNER)
+      const held = gate()
+      pds.beforeWrite = async (_op, input) => {
+        if (input.collection === BADGE_AWARD_COLLECTION) await held.closed
+      }
+      // CAROL's award write is in flight when the owner destroys the group.
+      await updateMembershipAwards(ctx, doomed, { reconcile: [CAROL] })
+      const destroying = app(OWNER, doomed)
+        .post(`/xrpc/${DESTROY}`)
+        .then((r) => r)
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      pds.beforeWrite = undefined
+      held.open()
+      expect((await destroying).status).toBe(200)
+      await membershipBadgeWorkIdle()
+      const [carol] = awardOf(CAROL, doomed)
+      expect(carol.value.validUntil).toBeDefined()
+    })
+
+    it('publishes nothing for a member added while the destroy is ending awards', async () => {
+      const held = gate()
+      pds.beforeWrite = async (_op, input) => {
+        if (input.collection !== BADGE_AWARD_COLLECTION) return
+        pds.beforeWrite = undefined
+        await held.closed
+      }
+      const destroying = app(OWNER, doomed)
+        .post(`/xrpc/${DESTROY}`)
+        .then((r) => r)
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      // The destroy is holding at its first award write.
+      const added = await app(ADMIN, doomed)
+        .post(`/xrpc/${ADD}`)
+        .send({ memberDid: CAROL, role: 'member' })
+      expect(added.status).toBe(200)
+      held.open()
+      expect((await destroying).status).toBe(200)
+      await membershipBadgeWorkIdle()
+      expect(awardOf(CAROL, doomed)).toHaveLength(0)
+      expect(awards(doomed).filter((a) => !a.value.validUntil)).toHaveLength(0)
+    })
+
+    it("ends the owner's award when a group is destroyed before its registration writes ran", async () => {
+      const fresh = `did:plc:fresh${seq++}`
+      const held = gate()
+      pds.beforeWrite = async () => {
+        await held.closed
+      }
+      await finalizeGroup(ctx, {
+        groupDid: fresh,
+        pdsUrl: 'https://pds.example.com',
+        appPassword: 'x',
+        ownerDid: 'did:plc:founder',
+        recoveryKeyMaterial: null,
+        action: 'group.register',
+        handle: 'fresh.example.com',
+      })
+      const destroying = request(
+        createTestApp(
+          { ...ctx, authVerifier: mockAuth('did:plc:founder', fresh) },
+          groupDestroyHandler,
+        ),
+      )
+        .post(`/xrpc/${DESTROY}`)
+        .then((r) => r)
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      pds.beforeWrite = undefined
+      held.open()
+      expect((await destroying).status).toBe(200)
+      await membershipBadgeWorkIdle()
+      const [founder] = awardOf('did:plc:founder', fresh)
+      expect(founder.value.validUntil).toBeDefined()
+    })
+
+    it('a destroy that fails reopens the awards it ended, and the group carries on', async () => {
+      const failingGlobal = new Proxy(globalDb, {
+        get(target, key) {
+          if (key === 'transaction') {
+            return () => ({
+              execute: async () => {
+                throw new Error('SQLITE_BUSY')
+              },
+            })
+          }
+          const value = (target as unknown as Record<string | symbol, unknown>)[key]
+          return typeof value === 'function'
+            ? (value as (...a: unknown[]) => unknown).bind(target)
+            : value
+        },
+      })
+      const res = await request(
+        createTestApp(
+          {
+            ...ctx,
+            globalDb: failingGlobal,
+            authVerifier: mockAuth(OWNER, doomed),
+          },
+          groupDestroyHandler,
+        ),
+      ).post(`/xrpc/${DESTROY}`)
+      expect(res.status).toBe(500)
+      await membershipBadgeWorkIdle()
+
+      expect(
+        await globalDb.selectFrom('groups').select('did').where('did', '=', doomed).execute(),
+      ).toHaveLength(1)
+      expect(awardOf(ALICE, doomed)[0].value.validUntil).toBeUndefined()
+      expect(awardOf(OWNER, doomed)[0].value.validUntil).toBeUndefined()
+      // Badge work resumes: a new member is published.
+      const added = await app(ADMIN, doomed)
+        .post(`/xrpc/${ADD}`)
+        .send({ memberDid: CAROL, role: 'member' })
+      expect(added.status).toBe(200)
+      await membershipBadgeWorkIdle()
+      expect(awardOf(CAROL, doomed)).toHaveLength(1)
+    })
+
+    it('a failed destroy does not reopen the award of someone who left meanwhile', async () => {
+      const held = gate()
+      let failTransaction = true
+      const flakyGlobal = new Proxy(globalDb, {
+        get(target, key) {
+          if (key === 'transaction' && failTransaction) {
+            return () => ({
+              execute: async () => {
+                await held.closed
+                throw new Error('SQLITE_BUSY')
+              },
+            })
+          }
+          const value = (target as unknown as Record<string | symbol, unknown>)[key]
+          return typeof value === 'function'
+            ? (value as (...a: unknown[]) => unknown).bind(target)
+            : value
+        },
+      })
+      const destroying = request(
+        createTestApp(
+          {
+            ...ctx,
+            globalDb: flakyGlobal,
+            authVerifier: mockAuth(OWNER, doomed),
+          },
+          groupDestroyHandler,
+        ),
+      )
+        .post(`/xrpc/${DESTROY}`)
+        .then((r) => r)
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      // The awards are ended; ALICE leaves before the destroy fails.
+      await groupDb.deleteFrom('group_members').where('member_did', '=', ALICE).execute()
+      failTransaction = false
+      held.open()
+      expect((await destroying).status).toBe(500)
+      await membershipBadgeWorkIdle()
+      expect(awardOf(ALICE, doomed)[0].value.validUntil).toBeDefined()
+      expect(awardOf(OWNER, doomed)[0].value.validUntil).toBeUndefined()
+    })
+
+    it('counts the wait for the badge queue against its budget', async () => {
+      membershipBadgeLimits.destroyBudgetMs = 50
+      for (let i = 0; i < 20; i++) await seedMember(groupDb, `did:plc:m${i}`, 'member', OWNER)
+      pds.beforeWrite = async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      await syncMembershipAwards(ctx, doomed) // queues a flush of ~400 ms
+      const started = Date.now()
+      const res = await app(OWNER, doomed).post(`/xrpc/${DESTROY}`)
+      expect(res.status).toBe(200)
+      expect(Date.now() - started).toBeLessThan(300)
+      expect(warnings.some((w) => /before its badge queue was free/.test(w.msg))).toBe(true)
     })
 
     it('a destroy that cannot even read its awards still succeeds', async () => {

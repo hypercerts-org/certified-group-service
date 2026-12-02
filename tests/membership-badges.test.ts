@@ -628,24 +628,13 @@ describe('membership badges', () => {
       })
     })
 
-    it("prefers the group's profile display name", async () => {
-      pds.put(
-        'app.certified.actor.profile',
-        'self',
-        { displayName: '  Acme Collective ' },
-        NEW_GROUP,
-      )
-      await finalize()
-      const def = pds.get(BADGE_DEFINITION_COLLECTION, MEMBERSHIP_BADGE_DEFINITION_RKEY, NEW_GROUP)!
-      expect(def.value.description).toBe('Member of Acme Collective.')
-    })
-
-    it('falls back to the Bluesky profile display name', async () => {
+    it("ignores the group's profile records, which any member can write", async () => {
+      pds.put('app.certified.actor.profile', 'self', { displayName: 'Acme Collective' }, NEW_GROUP)
       pds.put('app.bsky.actor.profile', 'self', { displayName: 'Acme on Bluesky' }, NEW_GROUP)
-      pds.put('app.certified.actor.profile', 'self', { displayName: '' }, NEW_GROUP)
       await finalize()
       const def = pds.get(BADGE_DEFINITION_COLLECTION, MEMBERSHIP_BADGE_DEFINITION_RKEY, NEW_GROUP)!
-      expect(def.value.description).toBe('Member of Acme on Bluesky.')
+      expect(def.value.description).toBe('Member of newgroup.pds.example.com.')
+      expect(pds.calls.filter((c) => c.collection.endsWith('.actor.profile'))).toHaveLength(0)
     })
 
     it('adopts a membership definition already in the repo (re-import) instead of rewriting it', async () => {
@@ -689,15 +678,6 @@ describe('membership badges', () => {
       // Written lazily, without the handle hint: resolved from the DID document.
       const def = pds.get(BADGE_DEFINITION_COLLECTION, MEMBERSHIP_BADGE_DEFINITION_RKEY, NEW_GROUP)!
       expect(def.value.description).toBe('Member of imported.pds.example.com.')
-    })
-
-    it('skips a profile that cannot be read and uses the next source', async () => {
-      pds.put('app.bsky.actor.profile', 'self', { displayName: 'Readable Profile' }, NEW_GROUP)
-      pds.failWhen = (op, input) =>
-        op === 'getRecord' && input.collection === 'app.certified.actor.profile'
-      await finalize()
-      const def = pds.get(BADGE_DEFINITION_COLLECTION, MEMBERSHIP_BADGE_DEFINITION_RKEY, NEW_GROUP)!
-      expect(def.value.description).toBe('Member of Readable Profile.')
     })
 
     it('names the group by its DID when nothing else resolves', async () => {

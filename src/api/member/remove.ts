@@ -12,6 +12,7 @@ import { ForbiddenError } from '../../errors.js'
 import { ROLE_HIERARCHY, canPerform, type Role } from '../../rbac/permissions.js'
 import {
   eraseFormerMemberAwards,
+  highestAwardRole,
   recordRemovalInTransaction,
   scheduleMembershipFlush,
 } from '../../badges/membership.js'
@@ -70,14 +71,31 @@ export default function (server: Server, ctx: AppContext) {
         // A former member's badge history can still be erased by an admin or
         // owner (the role check above already passed): their awards are deleted
         // and the call succeeds. Nothing to erase is still MemberNotFound.
-        if (erase && (await eraseFormerMemberAwards(ctx, groupDid, memberDid))) {
+        const formerRole = erase ? await highestAwardRole(groupDb, memberDid) : null
+        if (formerRole) {
+          const keyRef =
+            auth.credentials.authKind === 'apiKey' ? { apiKeyRef: auth.credentials.apiKeyRef } : {}
+          // The rule for removing a member, applied to the highest role their
+          // awards record: an admin cannot erase a former admin's or owner's
+          // history. The owner, who outranks every former member, can.
+          if (callerRole !== 'owner' && ROLE_HIERARCHY[callerRole!] <= ROLE_HIERARCHY[formerRole]) {
+            const reason =
+              'Cannot erase the history of a former member who held a role equal to or higher than yours'
+            await ctx.audit.log(groupDb, callerDid, 'member.remove', 'denied', {
+              memberDid,
+              eraseHistory: true,
+              formerMember: true,
+              ...keyRef,
+              reason,
+            })
+            throw new ForbiddenError(reason)
+          }
+          await eraseFormerMemberAwards(ctx, groupDid, memberDid)
           await ctx.audit.log(groupDb, callerDid, 'member.remove', 'permitted', {
             memberDid,
             eraseHistory: true,
             formerMember: true,
-            ...(auth.credentials.authKind === 'apiKey'
-              ? { apiKeyRef: auth.credentials.apiKeyRef }
-              : {}),
+            ...keyRef,
           })
           return jsonResponse({})
         }

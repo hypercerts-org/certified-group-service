@@ -208,6 +208,106 @@ describe('membership badge records are reserved', () => {
     expect(pds.list(BADGE_AWARD_COLLECTION)).toHaveLength(0)
   })
 
+  describe('the badge URI is parsed, not pattern-matched', () => {
+    const DEF = `${BADGE_DEFINITION_COLLECTION}/${MEMBERSHIP_BADGE_DEFINITION_RKEY}`
+    // Each of these is read as the group's definition by an AtUri parser, but
+    // none is a valid at-uri: refused outright.
+    it.each([
+      `AT://${GROUP}/${DEF}`,
+      `${GROUP}/${DEF}`,
+      `at://${GROUP}//${DEF}`,
+      `at://${GROUP}/${BADGE_DEFINITION_COLLECTION}//${MEMBERSHIP_BADGE_DEFINITION_RKEY}`,
+      `at://${GROUP}/${DEF}#fragment`,
+      `at://${GROUP}/${DEF}?query=1`,
+      `at://${GROUP}/${DEF}/extra`,
+      'not a uri at all',
+    ])('refuses an award citing %s as InvalidRequest', async (uri) => {
+      const res = await app(MEMBER)
+        .post(`/xrpc/${CREATE}`)
+        .send({ repo: GROUP, collection: BADGE_AWARD_COLLECTION, record: award(uri, MEMBER) })
+      expect(res.status).toBe(400)
+      expect(res.body.error).toBe('InvalidRequest')
+      expect(pds.list(BADGE_AWARD_COLLECTION)).toHaveLength(0)
+      const [denial] = await denials()
+      expect(JSON.parse(denial.detail!)).toMatchObject({
+        reason: 'badge.uri is not a valid at-uri',
+      })
+    })
+
+    it.each([
+      `at://${GROUP}/${DEF}`,
+      `at://group.example.com/${DEF}`,
+      `at://any.handle.example/${DEF}`,
+    ])('refuses an award citing the definition as %s with ReservedRecord', async (uri) => {
+      const res = await app(MEMBER)
+        .post(`/xrpc/${CREATE}`)
+        .send({ repo: GROUP, collection: BADGE_AWARD_COLLECTION, record: award(uri, MEMBER) })
+      expect(res.status).toBe(403)
+      expect(res.body.error).toBe('ReservedRecord')
+    })
+
+    it("allows an award citing another group's membership definition by its DID", async () => {
+      const res = await app(MEMBER)
+        .post(`/xrpc/${CREATE}`)
+        .send({
+          repo: GROUP,
+          collection: BADGE_AWARD_COLLECTION,
+          record: award(`at://did:plc:othergroup/${DEF}`),
+        })
+      expect(res.status).toBe(200)
+    })
+
+    it("allows an award citing a non-membership definition in the group's own repo", async () => {
+      const def = await app(MEMBER)
+        .post(`/xrpc/${CREATE}`)
+        .send({
+          repo: GROUP,
+          collection: BADGE_DEFINITION_COLLECTION,
+          record: { ...buildDefinitionRecord(GROUP, 'x', 'y'), badgeType: 'endorsement' },
+        })
+      expect(def.status).toBe(200)
+      expect(def.body.uri).toMatch(new RegExp(`^at://${GROUP}/${BADGE_DEFINITION_COLLECTION}/`))
+      const res = await app(MEMBER)
+        .post(`/xrpc/${CREATE}`)
+        .send({ repo: GROUP, collection: BADGE_AWARD_COLLECTION, record: award(def.body.uri) })
+      expect(res.status).toBe(200)
+    })
+  })
+
+  it('a member-written award the service does not track can be deleted by an admin', async () => {
+    // Planted through the repo endpoints before they refused membership awards.
+    pds.put(BADGE_AWARD_COLLECTION, '3kaaaaaaaaa2a', award(DEF_URI, MEMBER))
+    const res = await app(ADMIN)
+      .post(`/xrpc/${DELETE}`)
+      .send({ repo: GROUP, collection: BADGE_AWARD_COLLECTION, rkey: '3kaaaaaaaaa2a' })
+    expect(res.status).toBe(200)
+    expect(pds.list(BADGE_AWARD_COLLECTION)).toHaveLength(0)
+  })
+
+  it('refuses createRecord at the definition key or at a tracked award key', async () => {
+    const real = await publishAliceAward()
+    const atDefinitionKey = await app(OWNER)
+      .post(`/xrpc/${CREATE}`)
+      .send({
+        repo: GROUP,
+        collection: BADGE_DEFINITION_COLLECTION,
+        rkey: MEMBERSHIP_BADGE_DEFINITION_RKEY,
+        record: { ...buildDefinitionRecord(GROUP, 'x', 'y'), badgeType: 'endorsement' },
+      })
+    expect(atDefinitionKey.status).toBe(403)
+    expect(atDefinitionKey.body.error).toBe('ReservedRecord')
+    const atAwardKey = await app(OWNER)
+      .post(`/xrpc/${CREATE}`)
+      .send({
+        repo: GROUP,
+        collection: BADGE_AWARD_COLLECTION,
+        rkey: real.rkey,
+        record: award(OTHER_DEF_URI),
+      })
+    expect(atAwardKey.status).toBe(403)
+    expect(atAwardKey.body.error).toBe('ReservedRecord')
+  })
+
   it('a non-membership definition can still be created by an app', async () => {
     const res = await app(MEMBER)
       .post(`/xrpc/${CREATE}`)

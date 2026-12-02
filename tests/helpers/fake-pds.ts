@@ -18,6 +18,8 @@ interface RecordInput {
   collection: string
   rkey?: string
   record?: Record<string, unknown>
+  /** Compare-and-swap: the CID the record must have now, or null for "must not exist". */
+  swapRecord?: string | null
 }
 
 /** Real dag-cbor CID of a record, as a PDS would compute it. */
@@ -43,6 +45,16 @@ export class FakePds {
    * or the returned number as the status.
    */
   failWhen?: (op: FakePdsOp, input: RecordInput) => boolean | number
+  /**
+   * Replaces listRecords' answer (after the call is recorded and failure rules
+   * applied), to play a misbehaving or hostile PDS.
+   */
+  listRecordsOverride?: (input: {
+    repo: string
+    collection: string
+    limit?: number
+    cursor?: string
+  }) => Promise<{ records: unknown[]; cursor?: unknown }>
   /** Runs inside a write before it is applied (for interleaving tests). */
   beforeWrite?: (op: FakePdsOp, input: RecordInput) => Promise<void> | void
   private nextRkey = 0
@@ -63,6 +75,18 @@ export class FakePds {
       )
     }
     if (!READS.includes(op)) await this.beforeWrite?.(op, input)
+  }
+
+  /**
+   * Apply `swapRecord` as a PDS does, when the write commits (after
+   * `beforeWrite`, which like a real PDS ignores the caller's abort signal).
+   */
+  private checkSwap(input: RecordInput & { rkey: string }): void {
+    if (input.swapRecord === undefined) return
+    const current = this.records.get(this.key(input.repo, input.collection, input.rkey))
+    const matches =
+      input.swapRecord === null ? current === undefined : current?.cid === input.swapRecord
+    if (!matches) throw new XRPCError(400, 'InvalidSwap', 'fake PDS: record was at another CID')
   }
 
   /** The stored record value at collection/rkey, or undefined. */
@@ -116,6 +140,7 @@ export class FakePds {
         cursor?: string
       }) => {
         await this.enter('listRecords', input)
+        if (this.listRecordsOverride) return { data: await this.listRecordsOverride(input) }
         const all = this.list(input.collection, input.repo).sort((a, b) =>
           a.rkey.localeCompare(b.rkey),
         )
@@ -134,6 +159,7 @@ export class FakePds {
       },
       putRecord: async (input: RecordInput & { rkey: string; record: Record<string, unknown> }) => {
         await this.enter('putRecord', input)
+        this.checkSwap(input)
         const cid = this.put(input.collection, input.rkey, input.record, input.repo)
         return { data: { uri: `at://${input.repo}/${input.collection}/${input.rkey}`, cid } }
       },
@@ -145,6 +171,7 @@ export class FakePds {
       },
       deleteRecord: async (input: RecordInput & { rkey: string }) => {
         await this.enter('deleteRecord', input)
+        this.checkSwap(input)
         this.records.delete(this.key(input.repo, input.collection, input.rkey))
         return { data: {} }
       },

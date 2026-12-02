@@ -1,0 +1,267 @@
+/**
+ * A group's PDS is whatever server its account lives on — for an imported
+ * group, one its importer chose. Taking over the award records already in its
+ * repo must stay bounded whatever that server answers, and a group whose PDS
+ * misbehaves must not hold up any other group.
+ */
+import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import type { Kysely } from 'kysely'
+import { createTestContext, seedMember } from './helpers/mock-server.js'
+import { createTestGroupDb } from './helpers/test-db.js'
+import { FakePds } from './helpers/fake-pds.js'
+import { finalizeGroup } from '../src/api/group/finalize.js'
+import {
+  BADGE_AWARD_COLLECTION,
+  BADGE_DEFINITION_COLLECTION,
+  MEMBERSHIP_BADGE_DEFINITION_RKEY,
+  buildDefinitionRecord,
+  flushMembershipAwards,
+  membershipBadgeDefinitionUri,
+  membershipBadgeLimits,
+  membershipBadgeWorkIdle,
+  retryPendingMembershipAwards,
+  updateMembershipAwards,
+} from '../src/badges/membership.js'
+import type { AppContext } from '../src/context.js'
+import type { GlobalDatabase, GroupDatabase } from '../src/db/schema.js'
+
+const OWNER = 'did:plc:owner1'
+const FOUNDER = 'did:plc:founder'
+const DID_TYPE = 'app.certified.defs#did'
+const defaults = { ...membershipBadgeLimits }
+let seq = 0
+
+describe('membership badges against a misbehaving PDS', () => {
+  let ctx: AppContext
+  let globalDb: Kysely<GlobalDatabase>
+  let groupDb: Kysely<GroupDatabase>
+  let pds: FakePds
+  let warnings: Array<{ obj: Record<string, unknown>; msg: string }>
+  let group: string
+
+  const listCalls = () => pds.calls.filter((c) => c.op === 'listRecords').length
+  const awardPuts = () =>
+    pds.calls.filter((c) => c.op === 'putRecord' && c.collection === BADGE_AWARD_COLLECTION)
+  const pendingRows = () =>
+    groupDb
+      .selectFrom('membership_awards')
+      .select(['member_did', 'synced_revision'])
+      .where('synced_revision', 'is', null)
+      .execute()
+
+  /** A junk record of about `bytes` bytes, citing nothing. */
+  const junk = (repo: string, rkey: string, bytes = 2000) => ({
+    uri: `at://${repo}/${BADGE_AWARD_COLLECTION}/${rkey}`,
+    cid: 'bafyreigdmqpykrgxyaxtlafqpqhzrb7qy2rh75nldvfd4tucqmqqme5yje',
+    value: { junk: 'x'.repeat(bytes) },
+  })
+
+  const importGroup = async (did: string) => {
+    await finalizeGroup(ctx, {
+      groupDid: did,
+      pdsUrl: 'https://evil.example',
+      appPassword: 'x',
+      ownerDid: FOUNDER,
+      recoveryKeyMaterial: null,
+      action: 'group.import',
+      handle: 'evil.example',
+    })
+    await membershipBadgeWorkIdle()
+  }
+
+  beforeEach(async () => {
+    group = `did:plc:hostile${seq++}`
+    pds = new FakePds()
+    warnings = []
+    const tc = await createTestContext({ pdsAgents: pds.pool() })
+    ctx = {
+      ...tc.ctx,
+      logger: {
+        ...tc.ctx.logger,
+        warn: (obj: Record<string, unknown>, msg: string) => warnings.push({ obj, msg }),
+      } as unknown as AppContext['logger'],
+    }
+    globalDb = tc.globalDb
+    groupDb = tc.groupDb
+    await seedMember(groupDb, OWNER, 'owner')
+    membershipBadgeLimits.adoptMaxPages = 5
+  })
+
+  afterEach(async () => {
+    Object.assign(membershipBadgeLimits, defaults)
+    pds.listRecordsOverride = undefined
+    await membershipBadgeWorkIdle()
+    await groupDb.destroy()
+    await globalDb.destroy()
+  })
+
+  it('gives up on a listing that never ends, writes no award, and backs off', async () => {
+    let page = 0
+    pds.listRecordsOverride = async (input) => ({
+      records: Array.from({ length: 100 }, (_, i) => junk(input.repo, `3k${page}x${i}`)),
+      cursor: `c${++page}`,
+    })
+    await importGroup(group)
+
+    expect(listCalls()).toBe(5)
+    expect(awardPuts()).toHaveLength(0)
+    expect(await pendingRows()).toEqual([{ member_did: FOUNDER, synced_revision: null }])
+    const [gaveUp] = warnings.filter((w) => /gave up reading/.test(w.msg))
+    expect(gaveUp.obj).toMatchObject({
+      groupDid: group,
+      reason: 'more than 5 pages of award records',
+    })
+
+    // Backing off: the next flush does not list again.
+    await updateMembershipAwards(ctx, group, { reconcile: [OWNER] })
+    await membershipBadgeWorkIdle()
+    expect(listCalls()).toBe(5)
+    expect(awardPuts()).toHaveLength(0)
+  })
+
+  it('tries again once the back-off has passed, and catches up when the PDS behaves', async () => {
+    membershipBadgeLimits.adoptBackoffMs = 0
+    pds.listRecordsOverride = async () => ({ records: [junk(group, 'a')], cursor: 'same' })
+    await importGroup(group)
+    // Page 1, then the cursor repeats on page 2.
+    expect(listCalls()).toBe(2)
+    expect(
+      warnings.some((w) => w.obj.reason === 'listRecords returned a repeated or invalid cursor'),
+    ).toBe(true)
+
+    pds.listRecordsOverride = undefined
+    expect(await flushMembershipAwards(ctx, group)).toEqual({ written: 1, pending: 0 })
+    expect(pds.list(BADGE_AWARD_COLLECTION, group)).toHaveLength(1)
+  })
+
+  it('gives up on a page larger than it asked for', async () => {
+    pds.listRecordsOverride = async (input) => ({
+      records: Array.from({ length: 101 }, (_, i) => junk(input.repo, `r${i}`, 10)),
+    })
+    await importGroup(group)
+    expect(listCalls()).toBe(1)
+    expect(awardPuts()).toHaveLength(0)
+    expect(
+      warnings.some((w) => w.obj.reason === 'a listRecords page was larger than requested'),
+    ).toBe(true)
+  })
+
+  it('gives up when listing takes longer than its budget', async () => {
+    membershipBadgeLimits.adoptMaxPages = 1000
+    membershipBadgeLimits.adoptBudgetMs = 60
+    let page = 0
+    pds.listRecordsOverride = async (input) => {
+      await new Promise((resolve) => setTimeout(resolve, 25))
+      return { records: [junk(input.repo, `r${page}`, 10)], cursor: `c${++page}` }
+    }
+    const started = Date.now()
+    await importGroup(group)
+    expect(Date.now() - started).toBeLessThan(1000)
+    expect(listCalls()).toBeLessThanOrEqual(4)
+    expect(awardPuts()).toHaveLength(0)
+  })
+
+  it('keeps only valid membership awards of this repo from what it is sent', async () => {
+    const defUri = membershipBadgeDefinitionUri(group)
+    const defCid = pds.put(
+      BADGE_DEFINITION_COLLECTION,
+      MEMBERSHIP_BADGE_DEFINITION_RKEY,
+      buildDefinitionRecord(group, 'x', '2025-01-01T00:00:00.000Z'),
+      group,
+    )
+    const award = (uri: string, subject: unknown, extra: Record<string, unknown> = {}) => ({
+      uri,
+      cid: defCid,
+      value: {
+        $type: BADGE_AWARD_COLLECTION,
+        badge: { uri: defUri, cid: defCid },
+        subject: { $type: DID_TYPE, did: subject },
+        validFrom: '2025-01-01T00:00:00.000Z',
+        validUntil: '2025-02-01T00:00:00.000Z',
+        createdAt: '2025-01-01T00:00:00.000Z',
+        ...extra,
+      },
+    })
+    pds.listRecordsOverride = async () => ({
+      records: [
+        award(`at://${group}/${BADGE_AWARD_COLLECTION}/3kaaaaaaaaa2a`, 'did:plc:kept'),
+        // Another repo, another collection, a bad key, a bad subject, a bad CID.
+        award(`at://did:plc:elsewhere/${BADGE_AWARD_COLLECTION}/3kaaaaaaaaa2b`, 'did:plc:a'),
+        award(`at://${group}/app.bsky.feed.post/3kaaaaaaaaa2c`, 'did:plc:b'),
+        award(`at://${group}/${BADGE_AWARD_COLLECTION}/bad key`, 'did:plc:c'),
+        award(`at://${group}/${BADGE_AWARD_COLLECTION}/3kaaaaaaaaa2d`, 'not a did'),
+        {
+          ...award(`at://${group}/${BADGE_AWARD_COLLECTION}/3kaaaaaaaaa2e`, 'did:plc:d'),
+          cid: 'x',
+        },
+        // A huge note and a garbage end date are dropped, not stored.
+        award(`at://${group}/${BADGE_AWARD_COLLECTION}/3kaaaaaaaaa2f`, 'did:plc:e', {
+          note: 'n'.repeat(100_000),
+          validUntil: 'whenever',
+        }),
+        null,
+        'garbage',
+      ],
+    })
+    await importGroup(group)
+
+    const rows = await groupDb
+      .selectFrom('membership_awards')
+      .select(['rkey', 'member_did', 'role', 'valid_until'])
+      .where('member_did', '!=', FOUNDER)
+      .orderBy('rkey')
+      .execute()
+    expect(rows.map((r) => [r.rkey, r.member_did, r.role])).toEqual([
+      ['3kaaaaaaaaa2a', 'did:plc:kept', 'member'],
+      ['3kaaaaaaaaa2f', 'did:plc:e', 'member'],
+    ])
+    expect(rows[0].valid_until).toBe('2025-02-01T00:00:00.000Z')
+    // Ended now, and rewritten with a valid end.
+    expect(rows[1].valid_until).not.toBe('whenever')
+    expect(pds.calls.some((c) => c.op === 'putRecord' && c.rkey === '3kaaaaaaaaa2f')).toBe(true)
+  })
+
+  it("a hostile group's boot retry is bounded and does not hold up the next group", async () => {
+    membershipBadgeLimits.adoptMaxPages = 1000
+    membershipBadgeLimits.bootRetryPauseMs = 0
+    membershipBadgeLimits.bootRetryGroupBudgetMs = 80
+    const good = `did:plc:good${seq}`
+    // Each group gets its own database here.
+    const dbs = new Map(
+      await Promise.all(
+        [group, good].map(async (did) => [did, await createTestGroupDb()] as const),
+      ),
+    )
+    const twoGroups = {
+      ...ctx,
+      groupDbs: {
+        get: (did: string) => dbs.get(did)!.db,
+        getRaw: (did: string) => dbs.get(did)!.raw,
+        migrateGroup: async () => {},
+        destroyGroup: async () => {},
+        destroyAll: async () => {},
+      },
+    } as unknown as AppContext
+    // Both groups have a pending owner award; only the hostile repo stalls.
+    for (const did of [group, good]) {
+      await seedMember(dbs.get(did)!.db, FOUNDER, 'owner')
+      pds.failing.add('listRecords')
+      await updateMembershipAwards(twoGroups, did, { reconcile: [FOUNDER] })
+      await membershipBadgeWorkIdle()
+      pds.failing.delete('listRecords')
+    }
+
+    let page = 0
+    pds.listRecordsOverride = async (input) => {
+      if (input.repo === good) return { records: [] }
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      return { records: [junk(input.repo, `r${page}`, 10)], cursor: `c${++page}` }
+    }
+    const started = Date.now()
+    await retryPendingMembershipAwards(twoGroups, [group, good])
+    expect(Date.now() - started).toBeLessThan(1000)
+    expect(pds.list(BADGE_AWARD_COLLECTION, good)).toHaveLength(1)
+    expect(pds.list(BADGE_AWARD_COLLECTION, group)).toHaveLength(0)
+    for (const { db } of dbs.values()) await db.destroy()
+  })
+})

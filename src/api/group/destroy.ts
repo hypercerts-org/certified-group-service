@@ -2,7 +2,7 @@ import type { Server } from '@atproto/xrpc-server'
 import { XRPCError } from '@atproto/xrpc-server'
 import type { AppContext } from '../../context.js'
 import { registerAuthedMethod, jsonResponse, assertCanWithAudit } from '../util.js'
-import { endMembershipAwardsForDestroy, retireMembershipBadges } from '../../badges/membership.js'
+import { endMembershipAwardsForDestroy } from '../../badges/membership.js'
 
 /**
  * app.certified.group.destroy — remove a group from the group service.
@@ -66,8 +66,9 @@ export default function (server: Server, ctx: AppContext) {
 
       // While the group's credentials and award bookkeeping still exist, end
       // every published membership badge award (best-effort, time-bounded), so
-      // none keeps claiming a membership the service no longer governs.
-      await endMembershipAwardsForDestroy(ctx, groupDid)
+      // none keeps claiming a membership the service no longer governs. If the
+      // destroy then fails, the teardown is aborted and reopens them.
+      const badges = await endMembershipAwardsForDestroy(ctx, groupDid)
 
       // Remove global-DB state first, then the irreversible per-group file last.
       // The two global deletes run in one transaction so they can't half-apply
@@ -75,11 +76,16 @@ export default function (server: Server, ctx: AppContext) {
       // leave a registered group with no membership index). Only after the
       // transaction commits do we unlink the per-group file, so an interruption
       // leaves at worst an orphaned file (harmless, overwritten on re-import).
-      await ctx.globalDb.transaction().execute(async (trx) => {
-        await trx.deleteFrom('member_index').where('group_did', '=', groupDid).execute()
-        await trx.deleteFrom('groups').where('did', '=', groupDid).execute()
-      })
-      retireMembershipBadges(groupDid)
+      try {
+        await ctx.globalDb.transaction().execute(async (trx) => {
+          await trx.deleteFrom('member_index').where('group_did', '=', groupDid).execute()
+          await trx.deleteFrom('groups').where('did', '=', groupDid).execute()
+        })
+      } catch (err) {
+        await badges.abort()
+        throw err
+      }
+      badges.commit()
       await ctx.groupDbs.destroyGroup(groupDid)
 
       return jsonResponse({ groupDid })
