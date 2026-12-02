@@ -8,11 +8,11 @@
 
 Every check is scoped to the group named by `repo`.
 
-| Role   | May do (within that group)                                                                            |
-| ------ | ----------------------------------------------------------------------------------------------------- |
-| member | create records, edit/delete **own** records, upload blobs, list members                               |
-| admin  | + edit/delete **any** member's records, edit group profile, add/remove members, audit, group settings |
-| owner  | + set member/admin roles, propose ownership transfer                                                  |
+| Role   | May do (within that group)                                                                                                        |
+| ------ | --------------------------------------------------------------------------------------------------------------------------------- |
+| member | create records, edit/delete **own** records, upload blobs, list members, read group settings                                      |
+| admin  | + edit/delete **any** member's records, edit group profile, add/remove members, audit, change group settings, erase badge history |
+| owner  | + set member/admin roles, propose ownership transfer                                                                              |
 
 ## Constraints (server-enforced — don't fight them)
 
@@ -25,7 +25,9 @@ Every check is scoped to the group named by `repo`.
   or above their own level.
 - Any **non-owner** member can **self-remove**; removing others needs admin.
   An API key can call `member.add`, `member.remove` and `role.set` only with the
-  matching `rpc:` scope, capped by its issuer's role (`rpc:*` covers all three).
+  matching `rpc:` scope, capped by its issuer's role (`rpc:*` covers all three,
+  and `settings.get` / `settings.set` too). A key with the `member.remove` scope
+  can pass `eraseHistory`; there is no separate scope for it.
   A key without the scope gets `403 Forbidden`; key callers put `repo` on the
   querystring. A key may self-remove its issuer only with the `member.remove` scope.
   The owner cannot self-remove — `member.remove` rejects removing an owner
@@ -75,21 +77,37 @@ shapes and error tables:
 The service publishes membership as `app.certified.badge.award` records in the
 **group's** repo (definition at the fixed key
 `at://<groupDid>/app.certified.badge.definition/2222222222222`, one award per
-membership period). Don't create, edit or delete them yourself — `member.add`,
-`member.remove` and `role.set` maintain them, and your edits would be
-overwritten.
+membership period). You can't create, edit or delete them yourself:
+`repo.createRecord` / `putRecord` / `deleteRecord` answer `403 ReservedRecord`
+to any membership definition, any award citing the group's membership
+definition, and any award the service manages — for admins and API keys too.
+Endorsement awards and your own definitions are unaffected. `member.add`,
+`member.remove`, `role.set`, ownership changes and `group.destroy` (which ends
+every open award) maintain them.
 
 - `member.remove` **ends** the award (`validUntil`) by default; pass
   `eraseHistory: true` to delete all of that member's awards. Erasing needs
-  admin/owner, **even for self-removal** — a plain member gets `403`.
+  admin/owner, **even for self-removal** — a plain member gets `403`. An
+  admin/owner can also erase a **former** member's awards (`eraseHistory: true`
+  on a non-member who still has awards → `200`; no awards → `404
+MemberNotFound`). A former member can't erase their own.
 - `member.list` items carry `membershipAward: { uri, cid }` once published.
+  **Match by `uri`, never `cid`** — a role change rewrites the award and
+  changes its CID.
+- **Show a membership only once the member has accepted it** — an
+  `app.certified.badge.response` (`response: "accepted"`, matched by
+  `badgeAward.uri`) in their own repo — **in every mode**.
 - `settings.get` (member) / `settings.set` (admin) control
-  `membershipVisibility`: `public` (default), `memberChoice` (same records;
-  show the membership only after the member's own `app.certified.badge.response`
-  accepts it), `none` (no new awards).
-- Badge writes never fail the membership call. A group created before this
-  feature has no awards until an admin calls `settings.set` once with `public`
-  or `memberChoice` (idempotent backfill; it also retries failed writes).
+  `membershipVisibility`, the group's intent: `public` (default; apps may prompt
+  members to accept), `memberChoice` (members decide; the same records as
+  `public`), `none` (no new awards; published ones are kept current). Don't
+  treat `public` and `memberChoice` differently — outsiders can't tell them
+  apart.
+- Badge writes run **after** the response and never fail the membership call;
+  `membershipAward` may lag a moment. In a group created before this feature, a
+  member gets an award when a membership call touches them; `settings.set` with
+  `public` or `memberChoice` backfills everyone (idempotent; it returns
+  `{ backfilled, queued }` and writes in the background).
 
 Shapes and lifecycle:
 [api-reference.md#membership-badges](https://github.com/hypercerts-org/certified-group-service/blob/main/docs/api-reference.md#membership-badges).

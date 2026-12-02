@@ -455,7 +455,8 @@ const {
   data: { members, cursor },
 } = await groupAgent.call('app.certified.group.member.list', { repo: groupDid, limit: 50 })
 // members: [{ did, role, addedBy, addedAt, membershipAward? }, ...]
-// membershipAward: { uri, cid } of the member's current badge award, when published
+// membershipAward: { uri, cid } of the member's current badge award, when published.
+// Identify it by uri: a role change rewrites the award and gives it a new cid.
 
 // Add a member (requires admin)
 // Returns: { memberDid, role, addedBy, addedAt }
@@ -476,7 +477,9 @@ await groupAgent.call(
 )
 
 // Remove a member and delete every membership badge award they ever had
-// (requires admin or owner, also when removing yourself)
+// (requires admin or owner, also when removing yourself). An admin or owner
+// can also pass the DID of a former member who still has awards: they are
+// deleted and the call succeeds. A former member cannot erase their own.
 await groupAgent.call(
   'app.certified.group.member.remove',
   {},
@@ -504,8 +507,9 @@ fixed key `2222222222222`, so its URI is
 `subject`, the role in `note` (admins and owners only) and the join time in
 `validFrom`. Removing a member sets `validUntil`; `eraseHistory: true` deletes
 the awards instead. You do not write these records yourself — the service does,
-with the group's credentials, as part of `member.add`, `member.remove`,
-`role.set` and group registration. Record shapes and the full lifecycle:
+with the group's credentials, in the background after `member.add`,
+`member.remove`, `role.set`, `ownershipTransfer.accept`, `admin.setOwner`,
+group registration and `group.destroy` (which ends every open award). Record shapes and the full lifecycle:
 [API reference → Membership badges](./api-reference.md#membership-badges).
 
 Whether awards are written is the group setting `membershipVisibility`:
@@ -518,8 +522,10 @@ const {
 // 'public' (default) | 'memberChoice' | 'none'
 
 // Change it (requires admin). Setting public or memberChoice also backfills
-// awards for current members who have none, and retries failed writes.
-// Returns: { groupDid, membershipVisibility, membershipAwards?: { backfilled, written, pending } }
+// awards for current members who have none, re-verifies the badge definition
+// and retries failed writes. It returns once that work is queued; the records
+// are written in the background.
+// Returns: { groupDid, membershipVisibility, membershipAwards?: { backfilled, queued } }
 await groupAgent.call(
   'app.certified.group.settings.set',
   {},
@@ -528,24 +534,47 @@ await groupAgent.call(
 )
 ```
 
-| Value          | What the service writes                                                          | What your app should show                                                                                    |
-| -------------- | -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| `public`       | An award for every member                                                        | The membership                                                                                               |
-| `memberChoice` | An award for every member — the same records as `public`                         | The membership only once the member has accepted it with an `app.certified.badge.response` in their own repo |
-| `none`         | No new awards; existing awards stay; removals still end already-published awards | Nothing new                                                                                                  |
+The value records the group's intent; it does not change what is written.
+
+| Value          | The group's intent                                                    | What the service writes                                                                         |
+| -------------- | --------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `public`       | Every membership public; your app may prompt members to accept theirs | An award for every member                                                                       |
+| `memberChoice` | Each member decides whether to accept their award                     | The same records as `public`                                                                    |
+| `none`         | No memberships published                                              | No new awards; awards already published stay and are kept current (role changes, ends, erasure) |
+
+**In every mode, show a membership only once the member has accepted it**: an
+`app.certified.badge.response` with `response: "accepted"` in their own repo,
+whose `badgeAward.uri` is the award's URI. The records are identical in
+`public` and `memberChoice`, and `settings.get` is member-only, so your app
+cannot tell those modes apart for a group it is not in — do not try to treat
+them differently.
 
 Things to know:
 
-- **Badge writes never fail a membership change.** If the group's PDS is down,
-  `member.add` still returns 200 and the award is written on a later membership
-  change or `settings.set`. `member.list` shows `membershipAward` only once an
-  award has actually been published.
-- **Groups created before membership badges** have no awards until an admin
-  calls `settings.set` once with `public` or `memberChoice`. That call is
-  idempotent; it is the backfill.
-- **Don't edit these records through `repo.putRecord` / `repo.deleteRecord`.**
-  The service tracks what each award should say and would overwrite your edit
-  on its next write.
+- **Badge writes happen after the response and never fail a membership
+  change.** `member.add` returns before the award is written; if the group's
+  PDS is down, it still returns 200 and the award is written on a later
+  membership change, `settings.set` or service restart. `member.list` shows
+  `membershipAward` only once an award has actually been published, so don't
+  expect it immediately after `member.add`.
+- **Match awards by URI, never CID.** A role change rewrites the award in place
+  and gives it a new CID. A `cid` you saved, or the `badgeAward.cid` in a
+  member's `app.certified.badge.response`, may be older than the award's
+  current one; compare `uri`s.
+- **Groups created before membership badges** get awards member by member: the
+  first `member.add`, `role.set`, `ownershipTransfer.accept` or
+  `admin.setOwner` after the upgrade writes the definition and that member's
+  award (the default visibility is `public`). Everyone else gets theirs when an
+  admin calls `settings.set` with `public` or `memberChoice` — idempotent, and
+  the backfill. Set `none` first to opt a group out.
+- **You cannot write membership badge records yourself.**
+  `app.certified.group.repo.createRecord` / `putRecord` / `deleteRecord` answer
+  `403 ReservedRecord` — for every caller, admins and API keys included — to a
+  write at the definition key `2222222222222`, any definition with
+  `badgeType: "membership"`, any award whose `badge.uri` is the group's
+  membership definition, and a put or delete of an award the service manages.
+  Your own badges are unaffected: endorsement awards and your app's own
+  definitions in the group's repo work as before.
 
 ## Querying the audit log
 
@@ -617,7 +646,7 @@ Destroy is **lossy and irreversible** — plan for it before calling:
 
 - **Export the audit log first if you need it.** `app.certified.group.audit.query` works only while the group lives; destroy deletes the audit log along with the rest of the per-group data. The destroy itself is not written to that log (it is deleted in the same step) — only to the service's operational log.
 - **Re-import resurrects the account, not the group's history.** You can `app.certified.group.import` the surviving account, but the group starts with no authorship history. Records still on the group's PDS are untracked. A `putRecord` caller with create access but without `putAnyRecord` access can only write at an unused key. Updating a surviving record requires both permissions.
-- **Membership badges are left in place.** Destroy neither ends nor deletes the group's badge awards. Remove members first if open awards should not outlive the group. A later re-import reuses the badge definition but opens a new award for the owner.
+- **Membership badges are ended, not deleted.** Destroy sets `validUntil` on every published open badge award before it drops the group (best-effort, about 30 seconds at most; awards it cannot reach in time stay open). Erase members' history first if the records should not stay. A later re-import takes the old awards over instead of opening a second one for the owner.
 - **Clean up the DID document and app password yourself.** For `register`-created groups the `certified_group` entry in the DID document is left in place — remove it as the DID controller if you no longer want requests routed to the service. The stored app password is likewise not revoked at the PDS (the service cannot); revoke it directly against the account if that matters.
 
 ## Error handling
@@ -690,7 +719,8 @@ Key constraints:
 - Ownership transfer is a separate propose/accept flow; `accept` requires a DID-authenticated JWT, not an API key. The operator-only `admin.setOwner` endpoint can also reassign ownership, demoting the previous owner.
 - API-key-authenticated callers cannot create, list, or revoke API keys; JWT-authenticated members can use those endpoints
 - API-key-authenticated callers can call `member.add`, `member.remove` (including self-removal) and `role.set` only with the matching `rpc:` scope, and only as far as the issuing member's role allows. A key without the scope gets `403 Forbidden`. Key callers put `repo` on the querystring. An `rpc:*` key covers all three.
-- `settings.get` and `settings.set` are key-accessible with the matching `rpc:` scope; `settings.set` needs an admin- or owner-issued key.
+- `settings.get` and `settings.set` are key-accessible with the matching `rpc:` scope; `settings.set` needs an admin- or owner-issued key. An existing `rpc:*` key reaches both, capped by its issuer's role.
+- A key holding the `member.remove` scope can also pass `eraseHistory`; there is no separate scope for it.
 
 `*` Ownership-transfer `accept` and `cancel` have a member role floor, but their handlers apply additional identity checks: only the proposed owner can accept, and only the current owner or proposed owner can cancel.
 

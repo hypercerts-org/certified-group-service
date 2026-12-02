@@ -167,9 +167,10 @@ by CGS code**: the authz gate (`src/api/util.ts`) only consults a scope for ops
 present in `OPERATION_LXM` / `OPERATION_REPO_ACTION` (`src/auth/scopes.ts`); any
 op absent from both is denied to a key caller **regardless of scopes**. Today
 that surface is exactly: `member.list`, `audit.query`, `member.add`,
-`member.remove`, `role.set`, `ownershipTransfer.propose`,
-`ownershipTransfer.cancel` and `ownershipTransfer.status` (rpc), the `repo:`
-write actions, and `uploadBlob` (blob).
+`member.remove`, `role.set`, `settings.get`, `settings.set`,
+`ownershipTransfer.propose`, `ownershipTransfer.cancel` and
+`ownershipTransfer.status` (rpc), the `repo:` write actions, and `uploadBlob`
+(blob).
 
 Consequently **no scope or set** can grant key administration (`keys.create`,
 `keys.list`, `keys.delete`) or `ownershipTransfer.accept` — deliberately not

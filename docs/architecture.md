@@ -150,10 +150,11 @@ per-group SQLite model; identity and handle resolution stay outside it so no
 network call is made while it is held.
 
 [Membership badge](#membership-badges) writes use a second, separate instance of
-the same queue: each group's award writes are flushed one batch at a time, so two
-handlers never write the same award concurrently. A membership handler commits
-its SQLite change first and only then joins that queue; the queue never holds a
-membership write back.
+the same queue: each group's badge work (flushes, definition checks, re-import
+takeover) runs one job at a time, so two jobs never write the same award
+concurrently. A membership handler commits its SQLite change first and only then
+enqueues a flush, without waiting for it; the queue never holds a membership
+call back.
 
 The boundary does not extend to `member.remove` and `role.set`, which mutate
 membership and invalidate a proposal whose party changed. `accept` therefore
@@ -279,11 +280,12 @@ A single-row table holding the current pending ownership proposal. Expiry is laz
 
 A single-row table (`id` is always 1) of group-level settings. A group without a row has the defaults.
 
-| Column                            | Description                                                                             |
-| --------------------------------- | --------------------------------------------------------------------------------------- |
-| `membership_visibility`           | `public` (default), `memberChoice` or `none`                                            |
-| `membership_badge_definition_cid` | CID of the group's membership badge definition once written or adopted; null until then |
-| `updated_at`                      | Last change                                                                             |
+| Column                            | Description                                                                                 |
+| --------------------------------- | ------------------------------------------------------------------------------------------- |
+| `membership_visibility`           | `public` (default), `memberChoice` or `none`                                                |
+| `membership_badge_definition_cid` | CID of the group's membership badge definition once written or adopted; null until then     |
+| `membership_awards_adopted`       | 1 once the award records already in the repo (from an earlier registration) were taken over |
+| `updated_at`                      | Last change                                                                                 |
 
 #### `membership_awards`
 
@@ -364,42 +366,83 @@ stored credentials. Record shapes and the user-visible lifecycle are in the
 [API reference](api-reference.md#membership-badges).
 
 **Desired state in SQLite, repo as a projection.** Membership handlers never
-write badge records directly. After their own change commits, they call
-`updateMembershipAwards`, which in one synchronous step brings
+write badge records directly. In the request they only bring
 `membership_awards` in line with `group_members` for the DIDs involved — open a
 row for a new member, rewrite the role, set `valid_until` on removal, mark rows
-`erased` — bumping `revision` on each change. It then flushes: every row whose
+`erased` — bumping `revision` on each change (`updateMembershipAwards`).
+`member.remove` does this inside the same SQLite transaction as the removal
+(`MemberIndex.remove`'s `alsoInTransaction` callback), so a crash cannot keep
+one and lose the other. Then they schedule a flush and return: every row whose
 `synced_revision` lags its `revision`, or that is marked `erased`, is written
 with `putRecord` (or `deleteRecord`). Writes are idempotent because each award's
 record key is fixed when its row is created.
 
-**Failures leave rows pending; they never fail the request.**
-`updateMembershipAwards` catches everything and logs. A row whose write fails
-keeps its old `synced_revision` and is picked up by the group's next flush —
-the next membership change, or `settings.set`. A write that succeeds while the
-row has changed underneath it records the revision it wrote, not the current
-one, so the newer change is still flushed. There is no background retry loop:
-the pending state is durable, and the next operation on the group picks it up.
+**The flush runs in the background**, on the group's badge queue, after the
+response. At most one flush per group waits in the queue; a change made while
+one runs schedules exactly one more. `membershipBadgeWorkIdle()` resolves once
+all queued badge work has settled — tests use it to observe the repo after a
+request. The flush re-reads each row immediately before writing it, so a row
+changed or erased since the flush started is written as it is now; and a write
+that succeeds while the row changed underneath records the revision it wrote,
+not the current one, so the newer change is still flushed.
+
+**Failures leave rows pending; they never fail the request.** Errors are logged
+(`membership badge: ...`), never thrown. Each PDS call is aborted after
+`membershipBadgeLimits.callTimeoutMs` (10 s). A flush stops at the first error
+that says the PDS is unavailable — a timeout, a transport error, a 5xx, 429 or
+401 — and leaves the rest pending; any other 4xx is about that one record, so it
+is logged and the flush moves on. Pending rows are picked up by the group's next
+flush: the next membership change, `settings.set`, or the retry the service
+runs once at startup (`retryPendingMembershipAwards`, one group at a time, only
+groups with pending rows, in the background after `listen`). That retry is not a
+backfill: it opens no rows.
 
 **Backfill and reconciliation.** `syncMembershipAwards` reconciles every
-current member and every DID with an open award, then flushes. `settings.set`
-runs it whenever the resulting visibility is `public` or `memberChoice`. It is
-idempotent and is how groups that predate this feature get their awards. It is
-never run automatically at startup.
+current member and every DID with an open award, locally, and returns
+`{ backfilled, queued }`; in the background it re-verifies the definition and
+flushes. `settings.set` runs it whenever the resulting visibility is `public`
+or `memberChoice`. It is idempotent and is how groups that predate this feature
+get all their awards; until then, a member gets one when a membership operation
+touches them.
 
-**Visibility `none`** opens no new rows, and the flush publishes no new or
-updated open awards. Existing rows still track role changes and removals in
-SQLite, and switching back runs `syncMembershipAwards`, which opens the missing
-rows and publishes the current state. Ending an already-published award and
-erasing are still flushed under `none`, so no published record keeps claiming a
-membership that has ended.
+**Visibility `none`** opens no new rows, and the flush never publishes an award
+that was not already published. Awards already published stay current: role
+changes, ends and erasures are still written, so no published record keeps
+claiming something that is no longer true. Switching back runs
+`syncMembershipAwards`, which opens the missing rows.
 
 **The definition** sits at a fixed record key, `2222222222222` (the zero TID;
 the lexicon requires a TID key), so its URI follows from the group DID. It is
 written at `register` / `import` and otherwise before the group's first award.
-If a membership definition already exists at that key it is adopted, not
-rewritten, so awards that reference its CID stay valid. Its CID is cached in
-`group_settings`.
+A record already at that key is adopted only if it is canonical —
+`badgeType: "membership"` and `allowedIssuers` exactly the group DID — and
+overwritten otherwise. Its CID is cached in `group_settings`; a sync reads the
+record again, and when the CID changed it bumps the revision of every published
+award, so they are rewritten to cite the current CID. The description is the
+group's display name reduced to bounded plain text (`plainTextName`).
+
+**Re-import.** An account destroyed and imported again still holds its old
+awards. Before the group's first award write, the flush lists the repo's
+`app.certified.badge.award` records that cite the group's definition and takes
+them over (`adoptExistingAwardsLocked`): an open award of a current member
+becomes that member's row (replacing an unpublished row opened at
+registration), other open awards are ended, ended ones are tracked as they are.
+`membership_awards_adopted` makes this a one-time step. Until the listing has
+succeeded no award is written, so the owner cannot end up with two open awards.
+
+**Destroy.** `group.destroy` ends every published open award and flushes them
+(`endMembershipAwardsForDestroy`, bounded by
+`membershipBadgeLimits.destroyBudgetMs`), then retires the group so any badge
+work still queued for it is dropped. `initMembershipBadges` at the next
+registration un-retires it.
+
+**Reserved records.** `repo.createRecord` / `putRecord` / `deleteRecord` call
+`assertNotReservedBadgeRecord` after the RBAC check: the definition key, any
+definition with `badgeType: "membership"`, any award citing the group's
+membership definition, and any award rkey tracked in `membership_awards` are
+refused with `403 ReservedRecord` for every caller, and the denial is audited.
+Without this, any member could forge a group-issued membership award, and an
+admin could overwrite or delete one behind the service's back.
 
 ## Group lifecycle
 

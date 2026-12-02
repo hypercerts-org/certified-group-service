@@ -42,7 +42,7 @@ type GroupMembership = app.certified.groups.membership.list.GroupMembership
 
 The package exports [lex's NSID namespace tree](https://www.npmjs.com/package/@atproto/lex) (`app` and `com`) for every CGS-owned Lexicon under [`lexicons/app/`](../../lexicons/app/) plus `com.atproto.server.getServiceAuth`:
 
-- Group endpoints live under `app.certified.group.*` (`register`, `import`, `destroy`, `repo.*`, `member.*`, `role.set`, `keys.*`, `audit.query`, `ownershipTransfer.*`, `admin.setOwner`).
+- Group endpoints live under `app.certified.group.*` (`register`, `import`, `destroy`, `repo.*`, `member.*`, `role.set`, `settings.get`, `settings.set`, `keys.*`, `audit.query`, `ownershipTransfer.*`, `admin.setOwner`).
 - Cross-group membership lookup lives at `app.certified.groups.membership.list`.
 - Service-auth token minting lives at `com.atproto.server.getServiceAuth` (generated from the upstream AT Protocol Lexicon in [`lexicons/com.atproto.server.getServiceAuth.json`](lexicons/com.atproto.server.getServiceAuth.json)), so consumers can mint CGS service-auth tokens from a user's PDS without running a separate local `lex install` / `lex build` pipeline.
 - Deprecated `com.atproto.repo.*` proxy stubs are excluded.
