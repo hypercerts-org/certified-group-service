@@ -11,8 +11,9 @@ Feature: Membership badges
   com.atproto.repo.getRecord, as any client would. The suite re-imports the same
   account each run and destroy leaves badge records behind, so steps follow the
   award the service tracks (member.list membershipAward) rather than scanning
-  the repo. Uses the supported targeting form (aud = the service DID, explicit
-  repo). The Background re-seeds the admin and member and resets the visibility
+  the repo. The service writes badge records in the background after it has
+  answered, so record steps poll until the record appears or changes. Uses the
+  supported targeting form (aud = the service DID, explicit repo). The Background re-seeds the admin and member and resets the visibility
   to public, so scenarios that remove the member or change the setting are safe.
 
   Background:
@@ -73,6 +74,21 @@ Feature: Membership badges
     When the member removes themselves, erasing history
     Then the response status is 403
     And the response error is "Forbidden"
+
+  Scenario: An owner can erase the history of a member who already left
+    When the owner removes the member
+    Then the response status is 200
+    And the member's removed award has ended
+    When the owner erases the former member's history
+    Then the response status is 200
+    And the member's removed award is gone
+
+  # --- reserved records ---
+
+  Scenario: A member cannot forge a membership award through the generic record endpoint
+    When the member tries to create an award citing the group's membership definition
+    Then the response status is 403
+    And the response error is "ReservedRecord"
 
   # --- visibility none ---
 

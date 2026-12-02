@@ -10,6 +10,10 @@
  * run's group does not know about. Steps therefore never scan the repo for "the
  * member's award": they take the award the service tracks — the
  * `membershipAward` strong ref on member.list — and read that exact record.
+ *
+ * The service writes badge records in the background, after the response, so
+ * every step that expects a record to have appeared or changed polls for it
+ * (`eventually`) instead of reading once.
  */
 import { Given, When, Then } from '@cucumber/cucumber'
 import { strict as assert } from 'node:assert'
@@ -21,8 +25,30 @@ const SETTINGS_SET = 'app.certified.group.settings.set'
 const MEMBER_LIST = 'app.certified.group.member.list'
 const MEMBER_REMOVE = 'app.certified.group.member.remove'
 const ROLE_SET = 'app.certified.group.role.set'
+const CREATE_RECORD = 'app.certified.group.repo.createRecord'
 const DEFINITION = 'app.certified.badge.definition'
+const AWARD = 'app.certified.badge.award'
 const DEFINITION_RKEY = '2222222222222'
+
+/** How long a background badge write may take to show up in the group's repo. */
+const BADGE_WRITE_TIMEOUT_MS = 20_000
+const POLL_INTERVAL_MS = 250
+
+/**
+ * Retry `check` until it stops throwing or the time is up; rethrow its last
+ * error then. For records the service writes after it has answered.
+ */
+async function eventually<T>(check: () => Promise<T>): Promise<T> {
+  const deadline = Date.now() + BADGE_WRITE_TIMEOUT_MS
+  for (;;) {
+    try {
+      return await check()
+    } catch (err) {
+      if (Date.now() >= deadline) throw err
+      await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS))
+    }
+  }
+}
 
 type Role = 'owner' | 'member'
 
@@ -117,8 +143,11 @@ async function openAwardFor(world: CgsWorld, did: string): Promise<RepoRecord> {
 }
 
 async function rememberMemberAward(world: CgsWorld) {
-  const ref = await trackedAward(world, world.memberDid!)
-  assert.ok(ref, 'expected the member to have an award before removal')
+  const ref = await eventually(async () => {
+    const tracked = await trackedAward(world, world.memberDid!)
+    assert.ok(tracked, 'expected the member to have an award before removal')
+    return tracked
+  })
   world.memberAwardUri = ref.uri
 }
 
@@ -185,37 +214,73 @@ When('the owner lists the members with an explicit repo', async function (this: 
   await call(this, 'owner', MEMBER_LIST, { method: 'GET' })
 })
 
+When("the owner erases the former member's history", async function (this: CgsWorld) {
+  await call(this, 'owner', MEMBER_REMOVE, {
+    body: { memberDid: this.memberDid, eraseHistory: true },
+  })
+})
+
+When(
+  "the member tries to create an award citing the group's membership definition",
+  async function (this: CgsWorld) {
+    const definitionUri = `at://${this.groupDid}/${DEFINITION}/${DEFINITION_RKEY}`
+    const definition = await eventually(async () => {
+      const record = await getRecord(this, definitionUri)
+      assert.ok(record, 'expected the membership badge definition at its fixed key')
+      return record
+    })
+    await call(this, 'member', CREATE_RECORD, {
+      body: {
+        collection: AWARD,
+        record: {
+          $type: AWARD,
+          badge: { uri: definitionUri, cid: definition.cid },
+          subject: { $type: 'app.certified.defs#did', did: this.memberDid },
+          note: 'owner',
+          createdAt: new Date().toISOString(),
+        },
+      },
+    })
+  },
+)
+
 // --- records ---
 
 Then(
   "the group's repo has a membership badge definition issued by the group",
   async function (this: CgsWorld) {
-    const definition = await getRecord(
-      this,
-      `at://${this.groupDid}/${DEFINITION}/${DEFINITION_RKEY}`,
-    )
-    assert.ok(definition, 'expected the membership badge definition at its fixed key')
-    assert.equal(definition.value.badgeType, 'membership')
-    assert.deepEqual(definition.value.allowedIssuers, [
-      { $type: 'app.certified.defs#did', did: this.groupDid },
-    ])
+    await eventually(async () => {
+      const definition = await getRecord(
+        this,
+        `at://${this.groupDid}/${DEFINITION}/${DEFINITION_RKEY}`,
+      )
+      assert.ok(definition, 'expected the membership badge definition at its fixed key')
+      assert.equal(definition.value.badgeType, 'membership')
+      assert.deepEqual(definition.value.allowedIssuers, [
+        { $type: 'app.certified.defs#did', did: this.groupDid },
+      ])
+    })
   },
 )
 
 Then(
   "the group's repo has an open membership award for the member",
   async function (this: CgsWorld) {
-    const award = await openAwardFor(this, this.memberDid!)
-    const badge = award.value.badge as { uri: string }
-    assert.equal(badge.uri, `at://${this.groupDid}/${DEFINITION}/${DEFINITION_RKEY}`)
+    await eventually(async () => {
+      const award = await openAwardFor(this, this.memberDid!)
+      const badge = award.value.badge as { uri: string }
+      assert.equal(badge.uri, `at://${this.groupDid}/${DEFINITION}/${DEFINITION_RKEY}`)
+    })
   },
 )
 
 Then(
   "the group's repo has an open membership award for the owner",
   async function (this: CgsWorld) {
-    const award = await openAwardFor(this, this.ownerDid!)
-    assert.equal(award.value.note, 'owner')
+    await eventually(async () => {
+      const award = await openAwardFor(this, this.ownerDid!)
+      assert.equal(award.value.note, 'owner')
+    })
   },
 )
 
@@ -224,23 +289,31 @@ Then('the member has no tracked membership award', async function (this: CgsWorl
 })
 
 Then("the member's removed award has ended", async function (this: CgsWorld) {
-  const award = await getRecord(this, this.memberAwardUri!)
-  assert.ok(award, 'expected the ended award to remain in the repo')
-  assert.equal(typeof award.value.validUntil, 'string')
+  await eventually(async () => {
+    const award = await getRecord(this, this.memberAwardUri!)
+    assert.ok(award, 'expected the ended award to remain in the repo')
+    assert.equal(typeof award.value.validUntil, 'string')
+  })
 })
 
 Then("the member's removed award is gone", async function (this: CgsWorld) {
-  assert.equal(await getRecord(this, this.memberAwardUri!), undefined)
+  await eventually(async () => {
+    assert.equal(await getRecord(this, this.memberAwardUri!), undefined)
+  })
 })
 
 Then("the member's open award note is {string}", async function (this: CgsWorld, note: string) {
-  const award = await openAwardFor(this, this.memberDid!)
-  assert.equal(award.value.note, note)
+  await eventually(async () => {
+    const award = await openAwardFor(this, this.memberDid!)
+    assert.equal(award.value.note, note)
+  })
 })
 
 Then("the member's open award has no note", async function (this: CgsWorld) {
-  const award = await openAwardFor(this, this.memberDid!)
-  assert.equal(award.value.note, undefined)
+  await eventually(async () => {
+    const award = await openAwardFor(this, this.memberDid!)
+    assert.equal(award.value.note, undefined)
+  })
 })
 
 Then("the member list shows the member's open award", async function (this: CgsWorld) {
