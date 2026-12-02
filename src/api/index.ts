@@ -22,6 +22,8 @@ import ownershipTransferPropose from './ownershipTransfer/propose.js'
 import ownershipTransferAccept from './ownershipTransfer/accept.js'
 import ownershipTransferCancel from './ownershipTransfer/cancel.js'
 import ownershipTransferStatus from './ownershipTransfer/status.js'
+import settingsGet from './settings/get.js'
+import settingsSet from './settings/set.js'
 
 export function registerXrpcMethods(server: Server, ctx: AppContext): void {
   createRecord(server, ctx)
@@ -45,4 +47,6 @@ export function registerXrpcMethods(server: Server, ctx: AppContext): void {
   ownershipTransferAccept(server, ctx)
   ownershipTransferCancel(server, ctx)
   ownershipTransferStatus(server, ctx)
+  settingsGet(server, ctx)
+  settingsSet(server, ctx)
 }

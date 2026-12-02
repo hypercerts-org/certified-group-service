@@ -2,6 +2,7 @@ import type { Server } from '@atproto/xrpc-server'
 import { XRPCError } from '@atproto/xrpc-server'
 import type { AppContext } from '../../context.js'
 import { registerAuthedMethod, jsonResponse, assertCanWithAudit, resolveGroupDid } from '../util.js'
+import { updateMembershipAwards } from '../../badges/membership.js'
 
 /**
  * app.certified.group.ownershipTransfer.accept — proposed owner accepts.
@@ -158,6 +159,12 @@ export default function (server: Server, ctx: AppContext) {
       await ctx.audit.log(groupDb, callerDid, 'ownershipTransfer.accept', 'permitted', {
         newOwner: callerDid,
         previousOwner,
+      })
+
+      // Rewrite both members' membership badge awards with their new roles.
+      // Outside the ownership lock (it writes to the PDS) and best-effort.
+      await updateMembershipAwards(ctx, groupDid, {
+        reconcile: [callerDid, ...(previousOwner ? [previousOwner] : [])],
       })
 
       return jsonResponse({

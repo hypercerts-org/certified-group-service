@@ -4,6 +4,7 @@ import type { AppContext } from '../../context.js'
 import { registerAuthedMethod, assertCanWithAudit, jsonResponse, resolveGroupDid } from '../util.js'
 import { ForbiddenError } from '../../errors.js'
 import { ROLE_HIERARCHY, type Role } from '../../rbac/permissions.js'
+import { updateMembershipAwards } from '../../badges/membership.js'
 
 export default function (server: Server, ctx: AppContext) {
   registerAuthedMethod(server, 'app.certified.group.role.set', ctx, {
@@ -101,6 +102,9 @@ export default function (server: Server, ctx: AppContext) {
           ? { apiKeyRef: auth.credentials.apiKeyRef }
           : {}),
       })
+
+      // Rewrite the award's note with the new role. Best-effort, like member.add.
+      await updateMembershipAwards(ctx, groupDid, { reconcile: [memberDid] })
 
       return jsonResponse({ memberDid, role: newRole })
     },

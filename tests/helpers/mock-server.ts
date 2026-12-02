@@ -17,6 +17,7 @@ import { fileURLToPath } from 'node:url'
 import { createGroupServer } from '../../src/server.js'
 import { createFallbackErrorHandler } from '../../src/api/error-handler.js'
 import type { Server } from '@atproto/xrpc-server'
+import { XRPCError as ClientXRPCError } from '@atproto/xrpc'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const LEXICON_DIR = join(__dirname, '../../lexicons')
@@ -66,6 +67,12 @@ export async function createTestContext(overrides?: Partial<AppContext>): Promis
                 },
               }),
               deleteRecord: async () => ({ data: {} }),
+              // Nothing exists until written: lets the membership badge code
+              // (which reads before it writes the badge definition) complete
+              // against the default mock instead of logging a failure.
+              getRecord: async () => {
+                throw new ClientXRPCError(400, 'RecordNotFound', 'Could not locate record')
+              },
               putRecord: async (_input: unknown) => ({
                 data: {
                   uri: 'at://did:plc:testgroup/app.bsky.feed.post/abc123',

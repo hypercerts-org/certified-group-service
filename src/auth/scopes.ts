@@ -48,6 +48,9 @@ export function serviceScopeAud(serviceDid: string): string {
  * therefore covers them too. Owner immutability and the equal-or-higher-role
  * rules still apply to key callers, because the handlers enforce them.
  *
+ * Group settings (`settings.get`, `settings.set`) are key-accessible the same
+ * way: any member's key may read them, an admin's key may change them.
+ *
  * `ownershipTransfer.accept` is deliberately absent: accepting must prove *live*
  * control of the recipient DID, and an API key long outlives that control (see
  * the handler's own guard in `src/api/ownershipTransfer/accept.ts`). The other
@@ -64,6 +67,8 @@ const OPERATION_LXM: Partial<Record<Operation, string>> = {
   'ownershipTransfer.propose': 'app.certified.group.ownershipTransfer.propose',
   'ownershipTransfer.cancel': 'app.certified.group.ownershipTransfer.cancel',
   'ownershipTransfer.status': 'app.certified.group.ownershipTransfer.status',
+  'settings.get': 'app.certified.group.settings.get',
+  'settings.set': 'app.certified.group.settings.set',
 }
 
 /** The lxm an operation maps to, or undefined if it is not key-accessible. */

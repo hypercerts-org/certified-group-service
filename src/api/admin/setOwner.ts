@@ -3,6 +3,7 @@ import { XRPCError, AuthRequiredError } from '@atproto/xrpc-server'
 import { ensureValidDid } from '@atproto/syntax'
 import type { AppContext } from '../../context.js'
 import { registerAdminMethod, jsonResponse } from '../util.js'
+import { updateMembershipAwards } from '../../badges/membership.js'
 
 /**
  * app.certified.group.admin.setOwner — operator-only ownership reassignment.
@@ -114,6 +115,12 @@ export default function (server: Server, ctx: AppContext) {
           updatedAt: new Date().toISOString(),
         })
       }
+
+      // Both roles changed (and the new owner may be a new member): refresh their
+      // membership badge awards. Outside the ownership lock — it writes to the
+      // PDS — and best-effort, so it never fails the reassignment.
+      const changed = [newOwnerDid, ...(outcome.previousOwner ? [outcome.previousOwner] : [])]
+      await updateMembershipAwards(ctx, groupDid, { reconcile: changed })
 
       // updatedAt is the time of this operation, consistent with the no-op
       // branch — not the new owner's (older) original join time.

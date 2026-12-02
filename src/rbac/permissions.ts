@@ -21,6 +21,8 @@ export type Operation =
   | 'ownershipTransfer.accept'
   | 'ownershipTransfer.cancel'
   | 'ownershipTransfer.status'
+  | 'settings.get'
+  | 'settings.set'
 
 export const ROLE_HIERARCHY: Record<Role, number> = {
   member: 0,
@@ -58,6 +60,10 @@ const MIN_ROLE_FOR_OPERATION: Record<Operation, Role> = {
   'ownershipTransfer.accept': 'member',
   'ownershipTransfer.cancel': 'member',
   'ownershipTransfer.status': 'member',
+  // Group settings (membership visibility). Any member may read them; changing
+  // them is admin-level, like adding and removing members.
+  'settings.get': 'member',
+  'settings.set': 'admin',
 }
 
 export function canPerform(userRole: Role, operation: Operation): boolean {

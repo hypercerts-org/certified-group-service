@@ -2,6 +2,7 @@ import type { AppContext } from '../../context.js'
 import { activeEncryptionKey } from '../../config.js'
 import { ConflictError } from '../../errors.js'
 import { encrypt } from '../../pds/credentials.js'
+import { initMembershipBadges } from '../../badges/membership.js'
 
 export interface FinalizeGroupParams {
   /** DID of the group account (created by register, or pre-existing for import). */
@@ -26,11 +27,12 @@ export interface FinalizeGroupParams {
 
 /**
  * Shared tail of `group.register` and `group.import`: persist the group's
- * credentials, initialise its per-group database, seed the owner, and audit-log
- * the operation. Everything before this differs between the two (register
- * creates an account and signs a PLC op; import logs in to an existing one),
- * but from credential storage onward the two are identical save for the
- * recovery key and the audit action.
+ * credentials, initialise its per-group database, seed the owner, audit-log
+ * the operation, and publish the membership badge definition and owner award.
+ * Everything before this differs between the two (register creates an account
+ * and signs a PLC op; import logs in to an existing one), but from credential
+ * storage onward the two are identical save for the recovery key and the audit
+ * action.
  *
  * Throws `ConflictError('GroupAlreadyRegistered')` if the group DID is already
  * present in the `groups` table.
@@ -71,4 +73,9 @@ export async function finalizeGroup(ctx: AppContext, params: FinalizeGroupParams
 
   // Audit log the group creation/import
   await ctx.audit.log(groupDb, ownerDid, action, 'permitted', { handle })
+
+  // Publish the group's membership badge definition and the owner's award.
+  // Best-effort: registration and import never fail on a badge write; anything
+  // left unwritten is retried by the next membership change or settings.set.
+  await initMembershipBadges(ctx, groupDid, ownerDid, handle)
 }

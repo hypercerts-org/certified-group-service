@@ -9,6 +9,7 @@ import {
   decodeCursor,
   sqliteToIso,
 } from '../util.js'
+import { openAwardRefs } from '../../badges/membership.js'
 
 export default function (server: Server, ctx: AppContext) {
   registerAuthedMethod(server, 'app.certified.group.member.list', ctx, {
@@ -59,14 +60,27 @@ export default function (server: Server, ctx: AppContext) {
         nextCursor = encodeCursor(`${last.added_at}::${last.member_did}`)
       }
 
+      // The published membership badge award of each listed member, if any, so
+      // a client can reference it (e.g. a member accepting it with a
+      // badge.response) without listing the group's repo.
+      const awards = await openAwardRefs(
+        groupDb,
+        groupDid,
+        members.map((m) => m.member_did),
+      )
+
       return jsonResponse({
         cursor: nextCursor,
-        members: members.map((m) => ({
-          did: m.member_did,
-          role: m.role,
-          addedBy: m.added_by,
-          addedAt: sqliteToIso(m.added_at),
-        })),
+        members: members.map((m) => {
+          const award = awards.get(m.member_did)
+          return {
+            did: m.member_did,
+            role: m.role,
+            addedBy: m.added_by,
+            addedAt: sqliteToIso(m.added_at),
+            ...(award ? { membershipAward: award } : {}),
+          }
+        }),
       })
     },
   })

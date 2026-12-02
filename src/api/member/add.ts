@@ -11,6 +11,7 @@ import {
 } from '../util.js'
 import { ConflictError, ForbiddenError } from '../../errors.js'
 import { ASSIGNABLE_ROLES, ROLE_HIERARCHY, type Role } from '../../rbac/permissions.js'
+import { updateMembershipAwards } from '../../badges/membership.js'
 
 export default function (server: Server, ctx: AppContext) {
   registerAuthedMethod(server, 'app.certified.group.member.add', ctx, {
@@ -73,6 +74,10 @@ export default function (server: Server, ctx: AppContext) {
           ? { apiKeyRef: auth.credentials.apiKeyRef }
           : {}),
       })
+
+      // Publish the membership badge award, if the group's visibility allows it.
+      // Best-effort: a failed write is left pending and never fails member.add.
+      await updateMembershipAwards(ctx, groupDid, { reconcile: [memberDid] })
 
       return jsonResponse({
         memberDid: member.member_did,

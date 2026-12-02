@@ -9,13 +9,19 @@ import {
   resolveGroupDid,
 } from '../util.js'
 import { ForbiddenError } from '../../errors.js'
-import { ROLE_HIERARCHY, type Role } from '../../rbac/permissions.js'
+import { ROLE_HIERARCHY, canPerform, type Role } from '../../rbac/permissions.js'
+import { updateMembershipAwards } from '../../badges/membership.js'
 
 export default function (server: Server, ctx: AppContext) {
   registerAuthedMethod(server, 'app.certified.group.member.remove', ctx, {
     handler: async ({ auth, input: xrpcInput }) => {
       const { callerDid } = auth.credentials
-      const { repo, memberDid } = xrpcInput?.body as { repo?: string; memberDid: string }
+      const { repo, memberDid, eraseHistory } = xrpcInput?.body as {
+        repo?: string
+        memberDid: string
+        eraseHistory?: boolean
+      }
+      const erase = eraseHistory === true
 
       const groupDid = await resolveGroupDid(ctx, auth.credentials, repo)
       const groupDb = ctx.groupDbs.get(groupDid)
@@ -72,6 +78,22 @@ export default function (server: Server, ctx: AppContext) {
         throw new ForbiddenError('Cannot remove a member with equal or higher role')
       }
 
+      // Erasing the public record of a membership is admin-level. A non-self
+      // removal already passed the admin check above; self-removal skipped it,
+      // so a plain member leaving may end their award but not delete it.
+      if (erase && callerDid === memberDid && !canPerform(target.role, 'member.remove')) {
+        const reason = 'eraseHistory requires the admin or owner role'
+        await ctx.audit.log(groupDb, callerDid, 'member.remove', 'denied', {
+          memberDid,
+          eraseHistory: true,
+          ...(auth.credentials.authKind === 'apiKey'
+            ? { apiKeyRef: auth.credentials.apiKeyRef }
+            : {}),
+          reason,
+        })
+        throw new ForbiddenError(reason)
+      }
+
       const groupRaw = ctx.groupDbs.getRaw(groupDid)
       ctx.memberIndex.remove(groupRaw, groupDid, memberDid)
 
@@ -82,10 +104,20 @@ export default function (server: Server, ctx: AppContext) {
 
       await ctx.audit.log(groupDb, callerDid, 'member.remove', 'permitted', {
         memberDid,
+        ...(erase ? { eraseHistory: true } : {}),
         ...(auth.credentials.authKind === 'apiKey'
           ? { apiKeyRef: auth.credentials.apiKeyRef }
           : {}),
       })
+
+      // End the membership badge award (validUntil = now), or with eraseHistory
+      // delete every award this member holds in the group's repo. Best-effort:
+      // a failed write is left pending and never fails member.remove.
+      await updateMembershipAwards(
+        ctx,
+        groupDid,
+        erase ? { erase: [memberDid] } : { reconcile: [memberDid] },
+      )
 
       return jsonResponse({})
     },
