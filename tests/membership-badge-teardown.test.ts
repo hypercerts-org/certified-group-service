@@ -176,6 +176,22 @@ describe('membership badge teardown', () => {
     expect(pds.writes().map((w) => w.collection)).toEqual([BADGE_DEFINITION_COLLECTION])
   })
 
+  it('a flush reading the definition when the destroy begins does not write it', async () => {
+    let destroying: Promise<Teardown> | undefined
+    pds.failWhen = (op, input) => {
+      if (op === 'getRecord' && input.collection === BADGE_DEFINITION_COLLECTION && !destroying) {
+        destroying = endMembershipAwardsForDestroy(ctx, group)
+      }
+      return false
+    }
+    await updateMembershipAwards(ctx, group, { reconcile: [OWNER, ALICE] })
+    await vi.waitFor(() => expect(destroying).toBeDefined())
+    const teardown = await destroying!
+    teardown.commit()
+    await membershipBadgeWorkIdle()
+    expect(pds.writes()).toEqual([])
+  })
+
   it('a flush re-reading a record after a swap mismatch when the destroy begins does not write it again', async () => {
     await syncMembershipAwards(ctx, group)
     await membershipBadgeWorkIdle()

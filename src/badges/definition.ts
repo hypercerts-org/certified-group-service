@@ -44,12 +44,15 @@ async function resolveGroupName(
  * {@link isCanonicalDefinition}), and rewritten otherwise. When the CID differs
  * from the cached one, every published award is queued for rewriting, so no
  * award keeps citing a CID that is no longer the definition.
+ *
+ * If `stop()` holds once the record has been read, it throws instead of
+ * writing (a flush checks for a destroy this way).
  */
 export async function ensureDefinitionLocked(
   ctx: AppContext,
   groupDid: string,
   groupDb: Kysely<GroupDatabase>,
-  opts: { handle?: string; verify?: boolean; deadline?: number } = {},
+  opts: { handle?: string; verify?: boolean; deadline?: number; stop?: () => boolean } = {},
 ): Promise<StrongRef> {
   const uri = membershipBadgeDefinitionUri(groupDid)
   const cached = (await readSettings(groupDb))?.membership_badge_definition_cid ?? null
@@ -68,6 +71,7 @@ export async function ensureDefinitionLocked(
     cid = existing.cid
   } else {
     const name = await resolveGroupName(ctx, groupDid, opts.handle)
+    if (opts.stop?.()) throw new Error('membership badge definition write stopped')
     // Swap on what was just read, so a concurrent change is not silently lost.
     const res = await pdsCall(
       ctx,

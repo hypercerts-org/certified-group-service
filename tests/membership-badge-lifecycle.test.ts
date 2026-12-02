@@ -419,6 +419,51 @@ describe('membership badge lifecycle', () => {
     expect(most).toBeLessThanOrEqual(4)
   })
 
+  it('a newer flush that stops early leaves an older paused flush to carry on', async () => {
+    membershipBadgeLimits.flushBudgetMs = 15
+    const many = Array.from({ length: 60 }, (_, i) => `did:plc:blip${i}`)
+    for (const did of many) await seedMember(groupDb, did, 'member', OWNER)
+    pds.beforeWrite = () => new Promise((resolve) => setTimeout(resolve, 4))
+    let paused = false
+    const watched = {
+      ...ctx,
+      logger: {
+        ...ctx.logger,
+        info: (_obj: unknown, msg: string) => (paused ||= /paused/.test(msg)),
+      } as unknown as AppContext['logger'],
+    }
+    // One failed request, right after the first flush paused: the PDS is
+    // down for a moment, and the flush that meets it stops.
+    let blips = 0
+    pds.failWhen = (op) => op === 'putRecord' && paused && blips++ === 0
+    await updateMembershipAwards(watched, GROUP, { reconcile: many })
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    // A member joins meanwhile: a second flush from the top.
+    await seedMember(groupDb, CAROL, 'member', OWNER)
+    await updateMembershipAwards(watched, GROUP, { reconcile: [CAROL] })
+    await membershipBadgeWorkIdle()
+    expect(blips).toBeGreaterThan(0)
+    // At most the row only the stopped flush had on its list is left.
+    expect((await rows()).filter((r) => r.synced_revision !== r.revision).length).toBeLessThan(2)
+  })
+
+  it('a boot retry that overtakes a paused flush, then runs out of time, leaves nothing pending', async () => {
+    membershipBadgeLimits.flushBudgetMs = 50
+    membershipBadgeLimits.bootRetryGroupBudgetMs = 80
+    membershipBadgeLimits.bootRetryPauseMs = 0
+    const many = Array.from({ length: 60 }, (_, i) => `did:plc:boot${i}`)
+    for (const did of many) await seedMember(groupDb, did, 'member', OWNER)
+    pds.beforeWrite = () => new Promise((resolve) => setTimeout(resolve, 10))
+    await updateMembershipAwards(ctx, GROUP, { reconcile: many })
+    await new Promise((resolve) => setTimeout(resolve, 2))
+    // The boot pass reaches the group while that flush runs; its own flush is
+    // cut off at its deadline, mid-write.
+    await retryPendingMembershipAwards(ctx, [GROUP])
+    await membershipBadgeWorkIdle()
+    expect((await rows()).filter((r) => r.synced_revision !== r.revision)).toEqual([])
+    expect(awards()).toHaveLength((await rows()).length)
+  })
+
   it('skips a row that is gone by the time the flush reaches it', async () => {
     await seedMember(groupDb, ALICE, 'member', OWNER)
     await seedMember(groupDb, BOB, 'member', OWNER)

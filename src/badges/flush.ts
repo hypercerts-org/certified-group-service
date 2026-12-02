@@ -49,22 +49,36 @@ const failedRows = new Map<string, Map<string, number>>()
 const retryTimers = new Map<string, ReturnType<typeof setTimeout>>()
 
 /**
- * Per group, a token for its latest flush from the top: replaced by the next
- * one, dropped when a destroy commits. A continuation carries the token of the
- * flush it continues and stops once that is no longer the latest — the newer
- * flush's list holds every row still pending — so a group has one live chain
- * however many flushes paused. A flush (or takeover listing) still running when
- * its group's destroy commits finds its token gone too, even if the same DID
- * has been imported again meanwhile, and writes nothing more.
+ * Per group, the token of its live flush chain. A flush from the top claims it
+ * only once it has covered every row pending when it started — it reached the
+ * end of its list, or paused and queued the rest — never when it stopped early
+ * (the PDS unavailable, a failed definition write), so an older chain it did
+ * not cover carries on. A continuation carries its chain's token and stops at
+ * once when another has claimed the group, so a group has one live chain
+ * however many flushes paused. Dropped when a destroy commits.
  */
 const latestFlush = new Map<string, object>()
+
+/**
+ * Per group, a token for its current life in the service, replaced when a
+ * destroy commits. A flush (or its takeover listing) still running then finds
+ * its token gone, even if the same DID has been imported again meanwhile, and
+ * touches the group no more.
+ */
+const groupLives = new Map<string, object>()
+
+function lifeOf(groupDid: string): object {
+  let life = groupLives.get(groupDid)
+  if (!life) groupLives.set(groupDid, (life = {}))
+  return life
+}
 
 /** Where a flush that paused at its time limit carries on. */
 interface Continuation {
   /** The rows it had not reached, in order. */
   rkeys: readonly string[]
-  /** The token of the flush from the top it continues. */
-  flush: object
+  /** The token of the chain it belongs to. */
+  chain: object
 }
 
 /**
@@ -129,14 +143,15 @@ export async function runOnQueueBefore<T>(
 
 /**
  * Forget the in-memory badge state of a destroyed group: failed-row marks, a
- * pending takeover retry, and its latest flush, so work still running or
- * queued for it stops.
+ * pending takeover retry, its flush chain and its life, so work still running
+ * or queued for it stops.
  */
 export function forgetGroupFlushState(groupDid: string): void {
   failedRows.delete(groupDid)
   clearTimeout(retryTimers.get(groupDid))
   retryTimers.delete(groupDid)
   latestFlush.delete(groupDid)
+  groupLives.delete(groupDid)
 }
 
 /** Cancel every pending takeover retry timer. Called at shutdown, and by tests. */
@@ -238,12 +253,12 @@ export function scheduleMembershipFlush(ctx: AppContext, groupDid: string): void
  *
  * It starts no new write once `flushBudgetMs` has passed since any takeover
  * finished (having attempted at least one write), or after `deadline` (which
- * also cuts every PDS call to the time left). Stopped for time, it queues a job
- * at the back of the queue that carries on with the rows it had not reached
- * (`resume`) — never back to the first row, so the chain ends — and other work
- * queued for the group meanwhile gets its turn. A continuation whose flush has
- * been overtaken by a newer one from the top stops at once (see
- * {@link latestFlush}).
+ * also cuts every PDS call to the time left; a call cut off that way counts as
+ * stopped for time). Stopped for time, it queues a job at the back of the queue
+ * that carries on with the rows it had not reached (`resume`) — never back to
+ * the first row, so the chain ends — and other work queued for the group
+ * meanwhile gets its turn. A continuation stops at once if a newer flush has
+ * covered its rows since (see {@link latestFlush}).
  *
  * While the group is being destroyed only the destroy's own flush
  * (`publishedOnly`) runs: any other checks before every PDS write — the
@@ -271,16 +286,16 @@ export async function flushLocked(
 ): Promise<FlushResult> {
   if (retiredGroups.has(groupDid)) return { written: 0, pending: 0 }
   const groupDb = ctx.groupDbs.get(groupDid)
-  let token = opts.resume?.flush
-  if (token === undefined) latestFlush.set(groupDid, (token = {}))
-  else if (latestFlush.get(groupDid) !== token) {
-    // Overtaken by a newer flush from the top, which covers these rows.
+  if (opts.resume && latestFlush.get(groupDid) !== opts.resume.chain) {
+    // Overtaken by a newer flush that covered these rows.
     return { written: 0, pending: await countPending(groupDb) }
   }
+  const chain = opts.resume?.chain ?? {}
+  const life = lifeOf(groupDid)
   const publishedOnly = opts.publishedOnly === true
   // The group's destroy committed while this ran (it may even have been
   // imported again since): touch nothing of it.
-  const gone = () => retiredGroups.has(groupDid) || latestFlush.get(groupDid) !== token
+  const gone = () => retiredGroups.has(groupDid) || groupLives.get(groupDid) !== life
   // A destroy has started: leave the group to its own flush.
   const preempted = () => gone() || (retiringGroups.has(groupDid) && !publishedOnly)
   if ((await countPending(groupDb)) === 0) return { written: 0, pending: 0 }
@@ -305,7 +320,8 @@ export async function flushLocked(
   let definition: StrongRef | undefined
   let attempted = 0
   let stoppedAt: number | undefined
-  for (let i = 0; i < rkeys.length; i++) {
+  let i = 0
+  for (; i < rkeys.length; i++) {
     const rkey = rkeys[i]
     if (preempted()) break
     const now = Date.now()
@@ -336,8 +352,12 @@ export async function flushLocked(
 
     if (!row.erased && !definition) {
       try {
-        definition = await ensureDefinitionLocked(ctx, groupDid, groupDb, { deadline })
+        definition = await ensureDefinitionLocked(ctx, groupDid, groupDb, {
+          deadline,
+          stop: preempted,
+        })
       } catch (err) {
+        if (preempted()) break
         ctx.logger.warn(
           { err, groupDid },
           'membership badge: could not write the badge definition; awards left pending',
@@ -415,7 +435,11 @@ export async function flushLocked(
         { err, groupDid, rkey, memberDid: row.member_did },
         'membership badge: award write failed; left pending for retry',
       )
-      if (stopsFlush(err)) break
+      if (stopsFlush(err)) {
+        // Cut off by its own deadline: out of time, not a PDS that is down.
+        if (deadline !== undefined && Date.now() >= deadline) stoppedAt = i
+        break
+      }
       let failed = failedRows.get(groupDid)
       if (!failed) failedRows.set(groupDid, (failed = new Map()))
       failed.set(rkey, Date.now())
@@ -425,12 +449,16 @@ export async function flushLocked(
   if (gone()) return { written, pending: 0 }
   const pending = await countPending(groupDb)
   if (stoppedAt !== undefined && !retiringGroups.has(groupDid)) {
-    const resume = { rkeys: rkeys.slice(stoppedAt), flush: token }
+    const resume = { rkeys: rkeys.slice(stoppedAt), chain }
+    latestFlush.set(groupDid, chain)
     ctx.logger.info(
       { groupDid, written, pending, left: resume.rkeys.length },
       'membership badge: flush paused at its time limit; continuing in a new job',
     )
     inBackground(ctx, groupDid, 'flush', () => flushLocked(ctx, groupDid, { resume }))
+  } else if (i === rkeys.length && !publishedOnly) {
+    // Every row it set out to write was tried: older chains have nothing left.
+    latestFlush.set(groupDid, chain)
   }
   return { written, pending }
 }
