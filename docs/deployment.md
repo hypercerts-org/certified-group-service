@@ -182,7 +182,7 @@ Rotation does not help if an attacker had both the old key and a copy of the dat
 
 ## Membership badge takeover
 
-A group that enters the service through `group.import` is an existing account, and its repo may hold membership awards from an earlier registration of the same account (destroyed, then imported again). Before such a group's first award write, the service lists the award records in its repo and takes over the ones it wrote before (see [Membership badges](api-reference.md#membership-badges)). Groups created by `group.register`, and groups that existed before membership badges, skip this: the service never wrote an award in them. A membership award a member planted in such an older group through the repo endpoints, before they refused membership awards, stays until an admin deletes it with `com.atproto.repo.deleteRecord`. The group's per-group database (its file is described below) lists every award record a member or app wrote that way: `SELECT record_uri, author_did FROM group_record_authors WHERE collection = 'app.certified.badge.award'` (endorsements included; only those whose `badge.uri` names the group's membership definition are planted).
+A group that enters the service through `group.import` is an existing account, and its repo may hold membership awards from an earlier registration of the same account (destroyed, then imported again). Before such a group's first award write, the service lists the award records in its repo and takes over the ones it wrote before (see [Membership badges](api-reference.md#membership-badges)). Groups created by `group.register`, and groups that existed before membership badges, skip this: the service never wrote an award in them. For membership awards members planted in such older groups, see [below](#membership-awards-planted-in-older-groups).
 
 The listing is bounded: at most 10,000 award records of any kind (endorsements count too), 500 requests, 60 seconds, and 4 MiB of kept data. Until it succeeds the group gets no awards, and the service retries it by itself:
 
@@ -214,3 +214,23 @@ console.log(did, db.prepare('SELECT membership_awards_adopted FROM group_setting
 ```
 
 It prints the DID and `{ membership_awards_adopted: 1 }`; it fails with `unable to open database file` if no group with that DID is stored under `DATA_DIR`. It is safe while the service runs. The group's pending awards are written at its next retry (within the back-off logged last), its next membership change, or the next restart.
+
+## Membership awards planted in older groups
+
+Before the repo endpoints refused membership awards, a member could write one through `createRecord`/`putRecord`. The service records who wrote each record it relays, so it can still tell those awards from its own, and `group.destroy` deletes them (best-effort, within its time budget; any it could not check is logged as `membership badge: group destroyed before every award record members wrote was checked`, with their URIs). In a group that is not destroyed they stay until an admin deletes them with `com.atproto.repo.deleteRecord`. Delete any the destroy log names by hand too.
+
+To list the candidates, run this inside the container with the group's DID as the last argument. It prints each award record a member or app wrote through the repo endpoints, and who wrote it:
+
+```bash
+cd /app && node -e "
+const did = process.argv[1]
+const dir = (process.env.DATA_DIR || '/app/data') + '/groups/'
+const file = dir + require('crypto').createHash('sha256').update(did).digest('hex') + '.sqlite'
+const db = require('better-sqlite3')(file, { fileMustExist: true })
+db.pragma('busy_timeout = 5000')
+const rows = db.prepare('SELECT record_uri, author_did FROM group_record_authors WHERE collection = ? ORDER BY created_at').all('app.certified.badge.award')
+for (const row of rows) console.log(row.record_uri, row.author_did)
+" did:plc:example
+```
+
+Most are endorsements, which are not reserved. A planted membership award is one whose `badge.uri` names the group's membership definition, `at://<group DID>/app.certified.badge.definition/2222222222222`: read each with `com.atproto.repo.getRecord` and delete those. The command only reads; it is safe while the service runs.

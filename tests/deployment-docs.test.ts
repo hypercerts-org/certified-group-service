@@ -58,6 +58,51 @@ describe('docs/deployment.md', () => {
     }
   })
 
+  it('lists the award records members or apps wrote through the repo endpoints', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'cgs-docs-'))
+    try {
+      const pool = new GroupDbPool(join(dataDir, 'groups'))
+      await pool.migrateGroup('did:plc:example')
+      const at = (collection: string, rkey: string) => `at://did:plc:example/${collection}/${rkey}`
+      await pool
+        .get('did:plc:example')
+        .insertInto('group_record_authors')
+        .values([
+          {
+            record_uri: at('app.certified.badge.award', '3kplanted0001'),
+            author_did: 'did:plc:mallory',
+            collection: 'app.certified.badge.award',
+            created_at: '2025-01-01 00:00:00',
+          },
+          {
+            record_uri: at('app.certified.badge.definition', '3kdefinition1'),
+            author_did: 'did:plc:app',
+            collection: 'app.certified.badge.definition',
+            created_at: '2025-01-15 00:00:00',
+          },
+          {
+            record_uri: at('app.certified.badge.award', '3kendorse0001'),
+            author_did: 'did:plc:app',
+            collection: 'app.certified.badge.award',
+            created_at: '2025-02-01 00:00:00',
+          },
+        ])
+        .execute()
+      await pool.destroyAll()
+
+      const out = runDocumented(
+        documentedCommand('Membership awards planted in older groups'),
+        dataDir,
+      )
+      expect(out.trim().split('\n')).toEqual([
+        `${at('app.certified.badge.award', '3kplanted0001')} did:plc:mallory`,
+        `${at('app.certified.badge.award', '3kendorse0001')} did:plc:app`,
+      ])
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true })
+    }
+  })
+
   it('the same command fails, creating nothing, for a DID with no stored group', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'cgs-docs-'))
     try {

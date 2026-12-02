@@ -459,7 +459,9 @@ member becomes that member's row (replacing an unpublished row opened at
 registration), other open awards are ended, ended ones are tracked as they are.
 A record with a `group_record_authors` row was written by a member through the
 repo endpoints (the service never writes one for its own records): it is
-tracked as an erased row, so the flush deletes it and its authorship row. So
+tracked as an erased row, so the flush deletes it and its authorship row. Those
+rows go with the per-group database at destroy, so a re-import cannot see
+them; destroy deletes such awards first (below). So
 is every record of a DID that already has erased rows: an `eraseHistory` made
 before the takeover could run covers the records it then finds.
 `membership_awards_adopted` makes this a one-time step. Until the listing has
@@ -473,8 +475,8 @@ Migration 006 marks a group even where members or apps wrote award records
 through the repo endpoints (`group_record_authors` rows in
 `app.certified.badge.award`, endorsements mostly): its takeover would have to
 list all of them and, past the bounds, would never finish. So awards members
-planted before the reserved-record refusals existed are deleted automatically
-only in imported groups; elsewhere an admin deletes them with `deleteRecord`.
+planted before the reserved-record refusals existed stay until the group is
+destroyed, or an admin deletes them with `deleteRecord`.
 
 The group's PDS may be hostile (`group.import` accepts any https PDS), so the
 listing is bounded. Pages are filtered as they arrive, and of each membership
@@ -501,12 +503,19 @@ records than the bounds can be marked adopted by an operator; see
 
 **Destroy.** `endMembershipAwardsForDestroy` first marks the group retiring:
 no new flush or sync is scheduled, a queued sync or registration job does
-nothing, and any other flush — queued or running — checks before each PDS write
+nothing (a running one does not write the definition once it has read it),
+and any other flush — queued or running — checks before each PDS write
 (the definition's, between its read and its write; each award's; the re-put
 after a swap mismatch), stops, and
 does not carry on, so it neither holds the destroy up nor publishes a new
 award. Then it queues a job that ends every published open row and flushes
-them (`publishedOnly`). The `destroyBudgetMs` deadline starts at the call: the
+them (`publishedOnly`), then, with the time left, deletes the membership awards
+members planted (`deletePlantedAwards`): each untracked award record with a
+`group_record_authors` row is read back and deleted (swapping on its CID) if
+it cites the membership definition, and its authorship row with it. Those rows
+go with the per-group database, so this is the last moment the service can
+tell such awards from its own. It stops at the deadline or when the PDS is
+unavailable and logs the URIs it left. The `destroyBudgetMs` deadline starts at the call: the
 queue is usually free once the write in flight finishes, but if it has not
 reached the job by then the job is cancelled, and every PDS call in it is cut
 to the time left. A group whose takeover has not run is left alone, without
