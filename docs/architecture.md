@@ -359,7 +359,7 @@ Each log entry captures:
 
 ## Membership badges
 
-Code: `src/badges/membership.ts`. The service publishes membership as
+Code: `src/badges/` (`membership.ts` is the entry point and re-exports the rest). The service publishes membership as
 `app.certified.badge.definition` / `app.certified.badge.award` records (from the
 [hypercerts lexicon](https://github.com/hypercerts-org/hypercerts-lexicon)) in
 the group's own repo, written through the `PdsAgentPool` with the group's

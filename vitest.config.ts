@@ -32,10 +32,10 @@ export default defineConfig({
       ],
       // Ratchet thresholds — only ever increase. See AGENTS.md.
       thresholds: {
-        statements: 96,
+        statements: 97,
         branches: 93,
         functions: 95,
-        lines: 96,
+        lines: 97,
       },
     },
   },
