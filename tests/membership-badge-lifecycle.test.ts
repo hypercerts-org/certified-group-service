@@ -464,6 +464,30 @@ describe('membership badge lifecycle', () => {
     expect(awards()).toHaveLength((await rows()).length)
   })
 
+  it('a boot retry cut off while writing the definition hands its rows on', async () => {
+    for (const did of [ALICE, BOB]) await seedMember(groupDb, did, 'member', OWNER)
+    // The definition write failed before the restart: rows pending, no definition.
+    pds.failWhen = (op, input) =>
+      op === 'putRecord' && input.collection === BADGE_DEFINITION_COLLECTION
+    await updateMembershipAwards(ctx, GROUP, { reconcile: [OWNER, ALICE, BOB] })
+    await membershipBadgeWorkIdle()
+    expect((await rows()).filter((r) => r.synced_revision === null)).toHaveLength(3)
+    pds.failWhen = undefined
+    membershipBadgeLimits.bootRetryGroupBudgetMs = 50
+    membershipBadgeLimits.bootRetryPauseMs = 0
+    // The definition write outlasts the boot retry's budget.
+    let slow = true
+    pds.beforeWrite = async (_op, input) => {
+      if (slow && input.collection === BADGE_DEFINITION_COLLECTION) {
+        slow = false
+        await new Promise((resolve) => setTimeout(resolve, 150))
+      }
+    }
+    await retryPendingMembershipAwards(ctx, [GROUP])
+    await membershipBadgeWorkIdle()
+    expect((await rows()).filter((r) => r.synced_revision !== r.revision)).toEqual([])
+  })
+
   it('skips a row that is gone by the time the flush reaches it', async () => {
     await seedMember(groupDb, ALICE, 'member', OWNER)
     await seedMember(groupDb, BOB, 'member', OWNER)

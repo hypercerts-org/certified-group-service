@@ -1,13 +1,16 @@
 /** Entry points: membership changes, sync, registration, destroy and the boot retry. See membership.ts. */
-import { sql } from 'kysely'
+import { sql, type Kysely } from 'kysely'
 import type { AppContext } from '../context.js'
+import type { GroupDatabase } from '../db/schema.js'
+import { BADGE_AWARD_COLLECTION, membershipAwardUri } from './records.js'
 import {
   getMembershipVisibility,
   readSettings,
   setAwardsAdopted,
   awardsAdopted,
 } from './settings.js'
-import { membershipBadgeLimits } from './pds.js'
+import { membershipBadgeLimits, pdsCall, getRecordOrNull, stopsFlush } from './pds.js'
+import { membershipDefinitionCitation } from './reserved.js'
 import { countPending, countPendingPublished, reconcileMember, eraseMember } from './awards.js'
 import { ensureDefinitionLocked } from './definition.js'
 import { adoptionBackoff } from './takeover.js'
@@ -23,6 +26,9 @@ import {
 
 /** Rows per statement when a list of keys goes into `IN (...)`. */
 const BATCH = 500
+
+/** A destroy of the group has begun (or committed): no PDS work but its own. */
+const destroying = (groupDid: string) => retiringGroups.has(groupDid) || retiredGroups.has(groupDid)
 
 export interface SyncResult {
   /** Awards opened for current members who had none. */
@@ -114,14 +120,18 @@ export async function syncMembershipAwards(ctx: AppContext, groupDid: string): P
     inBackground(ctx, groupDid, 'sync', async () => {
       syncScheduled.delete(groupDid)
       // A destroy has started: no PDS work but its own (abort() resumes).
-      if (retiredGroups.has(groupDid) || retiringGroups.has(groupDid)) return
+      if (destroying(groupDid)) return
       const verifiedAt = definitionVerifiedAt.get(groupDid) ?? -Infinity
       const due = Date.now() - verifiedAt >= membershipBadgeLimits.definitionVerifyIntervalMs
       if (due && (await readSettings(groupDb))?.membership_badge_definition_cid) {
         try {
-          await ensureDefinitionLocked(ctx, groupDid, groupDb, { verify: true })
+          await ensureDefinitionLocked(ctx, groupDid, groupDb, {
+            verify: true,
+            stop: () => destroying(groupDid),
+          })
           definitionVerifiedAt.set(groupDid, Date.now())
         } catch (err) {
+          if (destroying(groupDid)) return
           ctx.logger.warn(
             { err, groupDid },
             'membership badge: could not verify the badge definition; awards left pending',
@@ -166,11 +176,15 @@ export async function initMembershipBadges(
   }
   inBackground(ctx, groupDid, 'registration', async () => {
     // Destroyed before this ran: nothing to publish (abort() resumes).
-    if (retiringGroups.has(groupDid) || retiredGroups.has(groupDid)) return
+    if (destroying(groupDid)) return
     const groupDb = ctx.groupDbs.get(groupDid)
     try {
-      await ensureDefinitionLocked(ctx, groupDid, groupDb, { handle })
+      await ensureDefinitionLocked(ctx, groupDid, groupDb, {
+        handle,
+        stop: () => destroying(groupDid),
+      })
     } catch (err) {
+      if (destroying(groupDid)) return
       ctx.logger.warn(
         { err, groupDid },
         'membership badge: could not write the badge definition at registration; will retry',
@@ -255,6 +269,7 @@ export async function endMembershipAwardsForDestroy(
           'membership badge: group destroyed with award writes still pending',
         )
       }
+      await deletePlantedAwards(ctx, groupDid, groupDb, deadline)
     })
     if (!outcome.ran) {
       ctx.logger.warn(
@@ -267,6 +282,76 @@ export async function endMembershipAwardsForDestroy(
   }
 
   return teardown(ctx, groupDid, ended, endedAt)
+}
+
+/**
+ * For a destroy: delete the membership awards members wrote through the repo
+ * endpoints before those refused them. Only now can they be told apart, by
+ * their authorship rows; those go with the group's database, and a later
+ * re-import's takeover would adopt them as the service's own. Each award record
+ * a member wrote (and the service does not track) is read back and deleted if
+ * it cites the group's membership definition. Best-effort: a failed PDS call is
+ * logged, it stops at `deadline` or once the PDS is unavailable, and it logs
+ * the URIs it left unchecked.
+ */
+async function deletePlantedAwards(
+  ctx: AppContext,
+  groupDid: string,
+  groupDb: Kysely<GroupDatabase>,
+  deadline: number,
+): Promise<void> {
+  const prefix = membershipAwardUri(groupDid, '')
+  const authored = await groupDb
+    .selectFrom('group_record_authors')
+    .select('record_uri')
+    .where('collection', '=', BADGE_AWARD_COLLECTION)
+    .where(sql<boolean>`substr(record_uri, 1, ${prefix.length}) = ${prefix}`)
+    // A tracked key is the service's, or a forgery the flush already deletes.
+    .where(
+      sql<boolean>`NOT EXISTS (SELECT 1 FROM membership_awards
+                      WHERE rkey = substr(record_uri, ${prefix.length + 1}))`,
+    )
+    .orderBy('created_at')
+    .execute()
+  const left = authored.map((r) => r.record_uri)
+  let deleted = 0
+  while (left.length > 0 && Date.now() < deadline) {
+    const uri = left[0]
+    const rkey = uri.slice(prefix.length)
+    try {
+      const record = await getRecordOrNull(ctx, groupDid, BADGE_AWARD_COLLECTION, rkey, deadline)
+      if (record && membershipDefinitionCitation(record.value.badge, groupDid) === 'cites') {
+        await pdsCall(
+          ctx,
+          groupDid,
+          (agent, callOpts) =>
+            agent.com.atproto.repo.deleteRecord(
+              { repo: groupDid, collection: BADGE_AWARD_COLLECTION, rkey, swapRecord: record.cid },
+              callOpts,
+            ),
+          deadline,
+        )
+        await groupDb.deleteFrom('group_record_authors').where('record_uri', '=', uri).execute()
+        deleted++
+      }
+    } catch (err) {
+      ctx.logger.warn({ err, groupDid, uri }, 'membership badge: could not check a planted award')
+      if (stopsFlush(err)) break
+    }
+    left.shift()
+  }
+  if (deleted > 0) {
+    ctx.logger.warn(
+      { groupDid, count: deleted },
+      'membership badge: deleted membership awards that members wrote through the repo endpoints',
+    )
+  }
+  if (left.length > 0) {
+    ctx.logger.warn(
+      { groupDid, unchecked: left.length, uris: left.slice(0, 50) },
+      'membership badge: group destroyed before every award record members wrote was checked; delete any that cite its membership definition by hand',
+    )
+  }
 }
 
 function teardown(

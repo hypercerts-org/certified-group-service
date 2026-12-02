@@ -29,7 +29,7 @@ export interface RepoWriteTarget {
  * authority is the group's DID or any handle. Handles are not resolved: one
  * naming another group's definition is refused too, which costs nothing.
  */
-function membershipDefinitionCitation(
+export function membershipDefinitionCitation(
   badge: unknown,
   groupDid: string,
 ): 'cites' | 'invalid' | 'other' {

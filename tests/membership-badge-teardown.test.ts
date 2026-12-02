@@ -192,6 +192,86 @@ describe('membership badge teardown', () => {
     expect(pds.writes()).toEqual([])
   })
 
+  it('a sync re-reading the definition when the destroy begins does not write it', async () => {
+    await syncMembershipAwards(ctx, group)
+    await membershipBadgeWorkIdle()
+    // Removed out of band: the next sync's check of it would write it again.
+    pds.records.delete(
+      `${group}/${BADGE_DEFINITION_COLLECTION}/${MEMBERSHIP_BADGE_DEFINITION_RKEY}`,
+    )
+    let destroying: Promise<Teardown> | undefined
+    let before = 0
+    pds.failWhen = (op, input) => {
+      if (op === 'getRecord' && input.collection === BADGE_DEFINITION_COLLECTION && !destroying) {
+        destroying = endMembershipAwardsForDestroy(ctx, group)
+        before = pds.calls.length
+      }
+      return false
+    }
+    await syncMembershipAwards(ctx, group)
+    await vi.waitFor(() => expect(destroying).toBeDefined())
+    const teardown = await destroying!
+    teardown.commit()
+    await membershipBadgeWorkIdle()
+    expect(
+      pds.calls
+        .slice(before)
+        .filter((c) => c.op === 'putRecord' && c.collection === BADGE_DEFINITION_COLLECTION),
+    ).toEqual([])
+  })
+
+  it('a registration reading the definition when the destroy begins does not write it', async () => {
+    let destroying: Promise<Teardown> | undefined
+    pds.failWhen = (op, input) => {
+      if (op === 'getRecord' && input.collection === BADGE_DEFINITION_COLLECTION && !destroying) {
+        destroying = endMembershipAwardsForDestroy(ctx, group)
+      }
+      return false
+    }
+    await initMembershipBadges(ctx, group, OWNER, 'g.example.com', 'register')
+    await vi.waitFor(() => expect(destroying).toBeDefined())
+    const teardown = await destroying!
+    teardown.commit()
+    await membershipBadgeWorkIdle()
+    expect(pds.writes()).toEqual([])
+  })
+
+  it('a destroy that cannot check the award records members wrote logs what it left', async () => {
+    await syncMembershipAwards(ctx, group)
+    await membershipBadgeWorkIdle()
+    const warned: Array<{ obj: unknown; msg: string }> = []
+    const logged = {
+      ...ctx,
+      logger: {
+        ...ctx.logger,
+        warn: (obj: unknown, msg: string) => warned.push({ obj, msg }),
+      } as unknown as AppContext['logger'],
+    }
+    for (const rkey of ['3kplanted0001', '3kplanted0002']) {
+      await groupDb
+        .insertInto('group_record_authors')
+        .values({
+          record_uri: `at://${group}/${BADGE_AWARD_COLLECTION}/${rkey}`,
+          author_did: ALICE,
+          collection: BADGE_AWARD_COLLECTION,
+        })
+        .execute()
+    }
+    pds.failing.add('getRecord')
+    const teardown = await endMembershipAwardsForDestroy(logged, group)
+    teardown.commit()
+    // The awards were still ended; the planted ones are left, and named.
+    expect(awards().filter((a) => !a.value.validUntil)).toEqual([])
+    const left = warned.find((w) => /before every award record/.test(w.msg))
+    expect(left?.obj).toMatchObject({
+      unchecked: 2,
+      uris: [
+        `at://${group}/${BADGE_AWARD_COLLECTION}/3kplanted0001`,
+        `at://${group}/${BADGE_AWARD_COLLECTION}/3kplanted0002`,
+      ],
+    })
+  })
+
   it('a flush re-reading a record after a swap mismatch when the destroy begins does not write it again', async () => {
     await syncMembershipAwards(ctx, group)
     await membershipBadgeWorkIdle()
@@ -495,5 +575,49 @@ describe('membership badge teardown during a takeover listing', () => {
     await membershipBadgeWorkIdle()
     expect(listCalls).toBe(2)
     expect(awardPuts()).toHaveLength(1)
+  })
+
+  it('deletes the membership awards members planted, so a re-import cannot adopt them', async () => {
+    await doImport()
+    await membershipBadgeWorkIdle()
+    // Written by members through createRecord before membership awards were
+    // refused: a planted membership award, and an endorsement.
+    const plant = (rkey: string, badgeUri: string) => {
+      pds.put(
+        BADGE_AWARD_COLLECTION,
+        rkey,
+        {
+          $type: BADGE_AWARD_COLLECTION,
+          badge: { uri: badgeUri, cid: 'x' },
+          subject: { $type: DID_TYPE, did: 'did:plc:mallory' },
+          validFrom: '2020-01-01T00:00:00.000Z',
+          createdAt: '2020-01-01T00:00:00.000Z',
+        },
+        GROUP,
+      )
+      return pool
+        .get(GROUP)
+        .insertInto('group_record_authors')
+        .values({
+          record_uri: `at://${GROUP}/${BADGE_AWARD_COLLECTION}/${rkey}`,
+          author_did: 'did:plc:mallory',
+          collection: BADGE_AWARD_COLLECTION,
+        })
+        .execute()
+    }
+    await plant('3kplantedaa2a', membershipBadgeDefinitionUri(GROUP))
+    await plant('3kendorseaa2a', `at://${GROUP}/app.certified.badge.definition/3kendorsedef0`)
+
+    await destroy()
+    expect(pds.get(BADGE_AWARD_COLLECTION, '3kplantedaa2a', GROUP)).toBeUndefined()
+    expect(pds.get(BADGE_AWARD_COLLECTION, '3kendorseaa2a', GROUP)).toBeDefined()
+    expect(logged).toContain(
+      'membership badge: deleted membership awards that members wrote through the repo endpoints',
+    )
+
+    await doImport()
+    await membershipBadgeWorkIdle()
+    const tracked = await pool.get(GROUP).selectFrom('membership_awards').select('rkey').execute()
+    expect(tracked.map((r) => r.rkey)).not.toContain('3kplantedaa2a')
   })
 })

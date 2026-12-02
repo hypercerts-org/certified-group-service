@@ -358,6 +358,11 @@ export async function flushLocked(
         })
       } catch (err) {
         if (preempted()) break
+        // Cut off by its own deadline: out of time, as for an award write.
+        if (deadline !== undefined && Date.now() >= deadline) {
+          stoppedAt = i
+          break
+        }
         ctx.logger.warn(
           { err, groupDid },
           'membership badge: could not write the badge definition; awards left pending',
