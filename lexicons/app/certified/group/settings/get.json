@@ -1,0 +1,36 @@
+{
+  "lexicon": 1,
+  "id": "app.certified.group.settings.get",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "Read the group's settings. Requires membership.",
+      "parameters": {
+        "type": "params",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "format": "at-identifier",
+            "description": "The handle or DID of the target group. Optional during the #27 deprecation window: omit it and the group is taken from the (deprecated) JWT aud claim instead."
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["groupDid", "membershipVisibility"],
+          "properties": {
+            "groupDid": { "type": "string", "format": "did" },
+            "membershipVisibility": {
+              "type": "string",
+              "knownValues": ["public", "memberChoice", "none"],
+              "description": "Whether the group service publishes membership as badge awards (app.certified.badge.award) in the group's repo. public (default): every member gets an award. memberChoice: every member gets an award too; whether the membership is shown is left to the member accepting it with an app.certified.badge.response in their own repo. none: no new awards are written."
+            }
+          }
+        }
+      },
+      "errors": [{ "name": "Unauthorized" }, { "name": "Forbidden" }]
+    }
+  }
+}

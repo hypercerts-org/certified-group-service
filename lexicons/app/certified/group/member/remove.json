@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "procedure",
-      "description": "Remove a member from the group. Requires admin or owner role.",
+      "description": "Remove a member from the group. Requires admin or owner role, except for self-removal. Ends the member's membership badge award, or deletes it with eraseHistory.",
       "input": {
         "encoding": "application/json",
         "schema": {
@@ -16,7 +16,12 @@
               "format": "at-identifier",
               "description": "The handle or DID of the target group. Optional during the #27 deprecation window: omit it and the group is taken from the (deprecated) JWT aud claim instead."
             },
-            "memberDid": { "type": "string", "format": "did" }
+            "memberDid": { "type": "string", "format": "did" },
+            "eraseHistory": {
+              "type": "boolean",
+              "default": false,
+              "description": "By default the member's membership badge award is ended (validUntil set to the removal time) and stays in the group's repo as history. When true, every membership badge award of this member is deleted instead, so no public record of the membership remains. Requires admin or owner role, also for self-removal."
+            }
           }
         }
       },

@@ -48,7 +48,21 @@
           "knownValues": ["member", "admin", "owner"]
         },
         "addedBy": { "type": "string", "format": "did" },
-        "addedAt": { "type": "string", "format": "datetime" }
+        "addedAt": { "type": "string", "format": "datetime" },
+        "membershipAward": {
+          "type": "ref",
+          "ref": "#awardRef",
+          "description": "The member's current membership badge award (app.certified.badge.award) in the group's repo. Absent when none has been published."
+        }
+      }
+    },
+    "awardRef": {
+      "type": "object",
+      "description": "Strong reference to a record, as com.atproto.repo.strongRef.",
+      "required": ["uri", "cid"],
+      "properties": {
+        "uri": { "type": "string", "format": "at-uri" },
+        "cid": { "type": "string", "format": "cid" }
       }
     }
   }

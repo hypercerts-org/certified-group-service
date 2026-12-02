@@ -30,10 +30,25 @@ type $lxm = typeof $lxm;
 
 export { $lxm };
 
-type Member = { $type?: "app.certified.group.member.list#member";"did":l.DidString;"role":"member" | "admin" | "owner" | l.UnknownString;"addedBy"?:l.DidString;"addedAt":l.DatetimeString };
+type Member = { $type?: "app.certified.group.member.list#member";"did":l.DidString;"role":"member" | "admin" | "owner" | l.UnknownString;"addedBy"?:l.DidString;"addedAt":l.DatetimeString;
+
+  /**
+   * The member's current membership badge award (app.certified.badge.award) in the group's repo. Absent when none has been published.
+   */
+  "membershipAward"?:AwardRef };
 
 export type { Member };
 
-const member = /*#__PURE__*/ l.typedObject<Member>($nsid, "member", /*#__PURE__*/ l.object({"did":/*#__PURE__*/ l.string({"format":"did"}),"role":/*#__PURE__*/ l.string<{"knownValues":["member","admin","owner"]}>(),"addedBy":/*#__PURE__*/ l.optional(/*#__PURE__*/ l.string({"format":"did"})),"addedAt":/*#__PURE__*/ l.string({"format":"datetime"})}));
+const member = /*#__PURE__*/ l.typedObject<Member>($nsid, "member", /*#__PURE__*/ l.object({"did":/*#__PURE__*/ l.string({"format":"did"}),"role":/*#__PURE__*/ l.string<{"knownValues":["member","admin","owner"]}>(),"addedBy":/*#__PURE__*/ l.optional(/*#__PURE__*/ l.string({"format":"did"})),"addedAt":/*#__PURE__*/ l.string({"format":"datetime"}),"membershipAward":/*#__PURE__*/ l.optional(/*#__PURE__*/ l.ref<AwardRef>((() => awardRef) as any))}));
 
 export { member };
+
+/** Strong reference to a record, as com.atproto.repo.strongRef. */
+type AwardRef = { $type?: "app.certified.group.member.list#awardRef";"uri":l.AtUriString;"cid":l.CidString };
+
+export type { AwardRef };
+
+/** Strong reference to a record, as com.atproto.repo.strongRef. */
+const awardRef = /*#__PURE__*/ l.typedObject<AwardRef>($nsid, "awardRef", /*#__PURE__*/ l.object({"uri":/*#__PURE__*/ l.string({"format":"at-uri"}),"cid":/*#__PURE__*/ l.string({"format":"cid"})}));
+
+export { awardRef };

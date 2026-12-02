@@ -1,0 +1,77 @@
+{
+  "lexicon": 1,
+  "id": "app.certified.group.settings.set",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Change the group's settings. Requires admin or owner role. When the resulting membershipVisibility is public or memberChoice, the call also reconciles the group's membership badge awards: it writes an award for every current member who lacks one and retries award writes left pending by an earlier failure. Setting none writes nothing; existing awards stay.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["membershipVisibility"],
+          "properties": {
+            "repo": {
+              "type": "string",
+              "format": "at-identifier",
+              "description": "The handle or DID of the target group. Optional during the #27 deprecation window: omit it and the group is taken from the (deprecated) JWT aud claim instead."
+            },
+            "membershipVisibility": {
+              "type": "string",
+              "knownValues": ["public", "memberChoice", "none"],
+              "description": "public, memberChoice or none. See app.certified.group.settings.get."
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["groupDid", "membershipVisibility"],
+          "properties": {
+            "groupDid": { "type": "string", "format": "did" },
+            "membershipVisibility": {
+              "type": "string",
+              "knownValues": ["public", "memberChoice", "none"]
+            },
+            "membershipAwards": {
+              "type": "ref",
+              "ref": "#awardSync",
+              "description": "Outcome of the award reconciliation. Absent when membershipVisibility is none."
+            }
+          }
+        }
+      },
+      "errors": [
+        { "name": "Unauthorized" },
+        { "name": "Forbidden" },
+        {
+          "name": "InvalidMembershipVisibility",
+          "description": "membershipVisibility must be one of: public, memberChoice, none"
+        }
+      ]
+    },
+    "awardSync": {
+      "type": "object",
+      "required": ["backfilled", "written", "pending"],
+      "properties": {
+        "backfilled": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Awards opened for current members who had none."
+        },
+        "written": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Award records written to or deleted from the group's repo by this call."
+        },
+        "pending": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Award writes still pending after this call (the group's PDS failed); retried by the next membership change or settings.set."
+        }
+      }
+    }
+  }
+}
