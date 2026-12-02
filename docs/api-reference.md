@@ -41,8 +41,8 @@ Either way the PDS delivers `aud` **bare** (`did:web:<host>`, no fragment). The 
 
 Group-scoped methods name their target group with an explicit `repo` field — an `at-identifier` (a handle **or** a DID), resolved to the group DID server-side. The JWT `aud` is the service DID. Where `repo` goes depends on the method kind:
 
-- **Query methods** (`member.list`, `audit.query`) and **raw-body / body-less methods** (`repo.uploadBlob`, `group.destroy`) read `repo` from the **querystring** (`?repo=<handle-or-did>`).
-- **JSON-body procedures** (`createRecord`, `putRecord`, `deleteRecord`, `member.add`, `member.remove`, `role.set`) read `repo` from the request **body**.
+- **Query methods** (`member.list`, `audit.query`, `settings.get`) and **raw-body / body-less methods** (`repo.uploadBlob`, `group.destroy`) read `repo` from the **querystring** (`?repo=<handle-or-did>`).
+- **JSON-body procedures** (`createRecord`, `putRecord`, `deleteRecord`, `member.add`, `member.remove`, `role.set`, `settings.set`) read `repo` from the request **body**.
 
 `repo` is the group selector itself; the service enforces authorization per-group via RBAC (membership/role), so a caller can only act on groups they already hold a role in. A `repo` that names no registered group is rejected with `401 Unknown group`; a handle that does not resolve is rejected with `401 Could not resolve repo to a DID`. The `repo` value is **not** covered by the JWT signature — the service-auth JWT signs only `iss`/`aud`/`exp`/`lxm`/`jti`, matching standard atproto, which never signs the resource. See `docs/design/aud-deprecation.md` for the security rationale.
 
@@ -134,6 +134,8 @@ Create a new group: provision a fresh account on the group's PDS and seed the ca
 }
 ```
 
+Once the group exists, the service writes its [membership badge](#membership-badges) definition and the owner's award to the group's repo. Those writes are best-effort: a failure is logged and does not fail the registration.
+
 The generated primary account password is not returned by the service. If the owner needs an account-level recovery path, supply a real recovery email and use the PDS's recovery flow; the CGS owner role alone does not prove control of the underlying PDS account.
 
 **Errors:**
@@ -181,6 +183,8 @@ Promote an **existing** PDS account into a group (the sibling of `register`, reu
 | 401  | InvalidAppPassword     | App password is wrong/revoked, or the account is not on the resolved PDS |
 | 409  | GroupAlreadyRegistered | A group already exists for this account                                  |
 
+As with `register`, the service then writes the group's [membership badge](#membership-badges) definition (or reuses a membership definition already in the repo) and the owner's award, best-effort.
+
 Unlike registered groups, the service holds **no recovery key** for an imported account (the owner's own credentials are their credible exit), and `import` does not modify the account's DID document.
 
 ### `POST /xrpc/app.certified.group.destroy`
@@ -196,6 +200,7 @@ Destroy is **lossy and irreversible.** The per-group database — the member ros
 - **Re-import works, but loses history.** Because the account survives, you can `app.certified.group.import` it again afterward — but the re-imported group starts with an empty authorship table. Records left on the PDS have no authorship entry: a `putRecord` caller without `putAnyRecord` access can only create at an unused `rkey`, not replace a surviving record. A caller with `putAnyRecord` access may update an untracked record. Re-import resurrects the account, not the group's governance state.
 - **Export the audit log first.** The audit log is readable via `app.certified.group.audit.query` only while the group lives. Once destroyed it is gone, and the destroy itself is **not** written to it (the log is deleted in the same operation) — only to the service's operational log. If you need a durable governance record, export it before destroying.
 - **The DID document still advertises the service.** For groups created via `register`, the `certified_group` service entry added to the group's DID document is **not** removed by destroy. A client or PDS may still route requests to the service, which will answer that the group is unknown. Removing that entry is the DID controller's responsibility.
+- **Membership badges stay as they are.** Destroy does not end or delete the group's [membership badge](#membership-badges) awards, so open awards keep claiming a membership the service no longer governs. Remove members first if that matters (`member.remove` ends their awards; the owner's award cannot be ended this way). A re-import reuses the badge definition but does not know the old awards, so it opens a second award for the owner.
 - **The app password is not revoked.** Destroy deletes the service's encrypted copy of the group-service app password but does **not** revoke it at the PDS — the service intentionally lacks full account access and cannot. The credential stays valid until the account controller revokes it directly; do so if old copies or backups are a concern.
 
 **Request body:** none. The target group is named by the `repo` querystring parameter (`?repo=<handle-or-did>`), with JWT `aud` = service DID.
@@ -496,6 +501,8 @@ The target group is named by the optional `repo` body field (a handle or DID), w
 
 The `role` field must be `"member"` or `"admin"`. The owner role cannot be assigned via any endpoint — it is fixed at registration and is immutable.
 
+Unless the group's [`membershipVisibility`](#group-settings) is `none`, the service also writes a [membership badge award](#membership-badges) for the new member in the group's repo. That write is best-effort: if the group's PDS fails, `member.add` still succeeds and the award is written later.
+
 **Response (200):**
 
 ```json
@@ -546,9 +553,17 @@ The target group is named by the optional `repo` body field (a handle or DID), w
 ```json
 {
   "repo": "did:plc:group123",
-  "memberDid": "did:plc:targetmember"
+  "memberDid": "did:plc:targetmember",
+  "eraseHistory": false
 }
 ```
+
+`eraseHistory` (optional, default `false`) decides what happens to the member's [membership badge awards](#membership-badges):
+
+- `false`: the current award is **ended** — rewritten with `validUntil` set to the removal time. The record stays in the group's repo as history.
+- `true`: **every** membership award of this member (the current one and those of earlier membership periods) is **deleted**, so no public record of the membership remains. Requires admin or owner, also when removing yourself: a plain member leaving with `eraseHistory: true` gets `403 Forbidden` and stays a member.
+
+The award write is best-effort, as for `member.add`.
 
 **Response (200):**
 
@@ -558,12 +573,12 @@ The target group is named by the optional `repo` body field (a handle or DID), w
 
 **Errors:**
 
-| Code | Name                   | Description                                                                                                                                 |
-| ---- | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| 400  | CannotRemoveOwner      | Cannot remove a member with the owner role                                                                                                  |
-| 401  | AuthenticationRequired | Missing or invalid JWT                                                                                                                      |
-| 403  | Forbidden              | Caller lacks admin role, target has equal/higher role than caller (and is not removing self), or an API key lacks the `member.remove` scope |
-| 404  | MemberNotFound         | Target is not a group member                                                                                                                |
+| Code | Name                   | Description                                                                                                                                                                                              |
+| ---- | ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 400  | CannotRemoveOwner      | Cannot remove a member with the owner role                                                                                                                                                               |
+| 401  | AuthenticationRequired | Missing or invalid JWT                                                                                                                                                                                   |
+| 403  | Forbidden              | Caller lacks admin role, target has equal/higher role than caller (and is not removing self), a plain member removing themselves asked for `eraseHistory`, or an API key lacks the `member.remove` scope |
+| 404  | MemberNotFound         | Target is not a group member                                                                                                                                                                             |
 
 **Example:**
 
@@ -610,7 +625,11 @@ The target group is named by the `repo` querystring parameter (`?repo=<handle-or
       "did": "did:plc:admin1",
       "role": "admin",
       "addedBy": "did:plc:owner1",
-      "addedAt": "2026-01-02T00:00:00Z"
+      "addedAt": "2026-01-02T00:00:00Z",
+      "membershipAward": {
+        "uri": "at://did:plc:group123/app.certified.badge.award/3lbcdefghij22",
+        "cid": "bafyrei..."
+      }
     }
   ],
   "cursor": "MjAyNi0wMS0wMlQwMDowMDowMFo6OmRpZDpwbGM6YWRtaW4x"
@@ -618,6 +637,8 @@ The target group is named by the `repo` querystring parameter (`?repo=<handle-or
 ```
 
 Members are ordered by `added_at ASC, member_did ASC`. The cursor is a base64-encoded string of `added_at::member_did`.
+
+`membershipAward` is a strong reference (`uri` + `cid`) to the member's current [membership badge award](#membership-badges). It is absent when no award has been published for the member: visibility `none`, a group that predates membership badges and has not been backfilled, or a write still pending.
 
 **Example:**
 
@@ -649,6 +670,8 @@ The target group is named by the optional `repo` body field (a handle or DID), w
 ```
 
 The `role` field can be `"member"` or `"admin"`. The owner role is immutable through `role.set`: a member cannot be promoted to owner, and an existing owner's role cannot be changed. Ownership transfer is a separate operation — see [Ownership transfer](#ownership-transfer).
+
+The member's open [membership badge award](#membership-badges) is rewritten with the new role in its `note` (best-effort; not under visibility `none`).
 
 **Response (200):**
 
@@ -682,6 +705,156 @@ curl -X POST https://group-service.example.com/xrpc/app.certified.group.role.set
     "role": "admin"
   }'
 ```
+
+---
+
+## Group settings
+
+Group-level settings. There is one so far, `membershipVisibility`, which controls the [membership badges](#membership-badges).
+
+| Value              | Effect                                                                                                                                                                                                                                                                                             |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `public` (default) | Every member gets an award.                                                                                                                                                                                                                                                                        |
+| `memberChoice`     | Every member gets an award too — the same records as `public`. The award is the group's half of the claim; the member's half is an `app.certified.badge.response` with `response: "accepted"` in their own repo. Clients should show membership in such a group only once the member has accepted. |
+| `none`             | No new awards are written and open awards are not updated. Existing awards stay; removing a member still ends (or, with `eraseHistory`, deletes) an award that was already published, so no record keeps claiming a membership that has ended.                                                     |
+
+### `GET /xrpc/app.certified.group.settings.get`
+
+Read the group's settings.
+
+**Required role:** member
+
+Callable by an [API key](#authenticating-with-an-api-key) holding `rpc:app.certified.group.settings.get`.
+
+**Query parameters:** `repo` (handle or DID of the target group).
+
+**Response (200):**
+
+```json
+{
+  "groupDid": "did:plc:group123",
+  "membershipVisibility": "public"
+}
+```
+
+**Errors:**
+
+| Code | Name                   | Description                                                          |
+| ---- | ---------------------- | -------------------------------------------------------------------- |
+| 400  | InvalidRequest         | `repo` is missing, so no group could be resolved                     |
+| 401  | AuthenticationRequired | Missing or invalid JWT, or `repo` names no registered group          |
+| 403  | Forbidden              | Caller is not a member, or an API key lacks the `settings.get` scope |
+
+### `POST /xrpc/app.certified.group.settings.set`
+
+Change the group's settings.
+
+**Required role:** admin
+
+Callable by an [API key](#authenticating-with-an-api-key) holding `rpc:app.certified.group.settings.set`, capped by the issuing member's current role. A key caller puts `repo` on the querystring.
+
+**Request body:**
+
+```json
+{
+  "repo": "did:plc:group123",
+  "membershipVisibility": "public"
+}
+```
+
+`membershipVisibility` is required: `public`, `memberChoice` or `none`.
+
+Changing the value never rewrites existing records. Setting `none` writes nothing. Setting `public` or `memberChoice` — including setting the current value again — also **reconciles** the group's awards: it writes an award for every current member who lacks one (backdated to when they joined), refreshes role notes that drifted, ends awards of DIDs that are no longer members, and retries award writes left pending by an earlier PDS failure. It is idempotent; calling it is how a group that predates membership badges is backfilled.
+
+**Response (200):**
+
+```json
+{
+  "groupDid": "did:plc:group123",
+  "membershipVisibility": "public",
+  "membershipAwards": { "backfilled": 3, "written": 3, "pending": 0 }
+}
+```
+
+`membershipAwards` is absent when the new value is `none`. `backfilled`: awards opened for members who had none. `written`: award records written to or deleted from the group's repo by this call. `pending`: writes that failed and will be retried.
+
+**Errors:**
+
+| Code | Name                        | Description                                                           |
+| ---- | --------------------------- | --------------------------------------------------------------------- |
+| 400  | InvalidMembershipVisibility | `membershipVisibility` is not `public`, `memberChoice` or `none`      |
+| 400  | InvalidRequest              | `membershipVisibility` is missing                                     |
+| 401  | AuthenticationRequired      | Missing or invalid JWT                                                |
+| 403  | Forbidden                   | Caller lacks admin role, or an API key lacks the `settings.set` scope |
+
+---
+
+## Membership badges
+
+The group service publishes the group's membership as [Certified badge](https://github.com/hypercerts-org/hypercerts-lexicon) records in the **group's own repo**, written with the group's stored credentials — the same path as `app.certified.group.repo.createRecord`. They are ordinary public atproto records: read them from the group's PDS with `com.atproto.repo.getRecord` / `listRecords`. The group service does not serve them.
+
+| Record           | Collection                       | Record key                               | Written                                                                                                   |
+| ---------------- | -------------------------------- | ---------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| Badge definition | `app.certified.badge.definition` | `2222222222222`, the same in every group | At `group.register` / `group.import`; for a group that predates membership badges, before its first award |
+| Award            | `app.certified.badge.award`      | A new TID per membership period          | When a member is added, unless visibility is `none`                                                       |
+
+The definition's key is fixed so its URI follows from the group DID alone: `at://<groupDid>/app.certified.badge.definition/2222222222222`. The lexicon requires a TID key; `2222222222222` is the zero TID.
+
+**Definition:**
+
+```json
+{
+  "$type": "app.certified.badge.definition",
+  "badgeType": "membership",
+  "title": "Group member",
+  "description": "Member of Example Collective.",
+  "allowedIssuers": [{ "$type": "app.certified.defs#did", "did": "did:plc:group123" }],
+  "createdAt": "2026-12-01T12:00:00.000Z"
+}
+```
+
+The description names the group by its profile display name (`app.certified.actor.profile`, then `app.bsky.actor.profile`), else its handle, else its DID. A membership definition already at that key — a re-imported group, say — is reused rather than rewritten, so awards pointing at it stay valid.
+
+**Award:**
+
+```json
+{
+  "$type": "app.certified.badge.award",
+  "badge": {
+    "uri": "at://did:plc:group123/app.certified.badge.definition/2222222222222",
+    "cid": "bafyrei..."
+  },
+  "subject": { "$type": "app.certified.defs#did", "did": "did:plc:member1" },
+  "note": "admin",
+  "validFrom": "2026-12-01T12:00:00.000Z",
+  "createdAt": "2026-12-01T12:00:01.000Z"
+}
+```
+
+- `note` is the member's role as display text, for `admin` and `owner`. Plain members have no note.
+- `validFrom` is when the member was added (their `addedAt`).
+- `validUntil` is added when the membership ends. Every other field stays as it was.
+
+**Lifecycle:**
+
+| Event                                                    | Award                                                                   |
+| -------------------------------------------------------- | ----------------------------------------------------------------------- |
+| `member.add`                                             | A new award (new record key)                                            |
+| `role.set`, `ownershipTransfer.accept`, `admin.setOwner` | The same record, `note` rewritten                                       |
+| `member.remove`                                          | The same record, `validUntil` set to the removal time; it stays         |
+| `member.remove` with `eraseHistory: true`                | Every award of that member deleted, earlier membership periods included |
+| The member is added again                                | A new award for the new period                                          |
+| `group.register` / `group.import`                        | The definition, and an award for the owner                              |
+
+Whether awards are written at all is the group's [`membershipVisibility`](#group-settings).
+
+**Failures never fail the membership change.** The service keeps, per group, what each award should say. If the group's PDS rejects a write, the operation still succeeds and the write stays pending; it is retried by the group's next membership change or `settings.set`. Each award's record key is assigned before its first write, so a retry overwrites the same record and never creates a duplicate.
+
+**Groups created before membership badges** have no award records until an admin calls `settings.set` with `public` or `memberChoice` once; that backfills every current member. Members added after the upgrade get awards straight away.
+
+**Reading them.** `member.list` returns each member's current award as `membershipAward` (`uri` + `cid`). Without the group service, list `app.certified.badge.award` in the group's repo and match `subject.did`. An award is the group's: it lives in the group's repo, its `badge` points at the definition in the same repo, and the definition's `allowedIssuers` holds the group DID.
+
+These records are managed by the group service. Do not edit or delete them through `repo.putRecord` / `repo.deleteRecord`: the service would not know, and its next write to that award would undo the change.
 
 ---
 
@@ -909,11 +1082,11 @@ Request body:
 
 **Scope kinds:**
 
-| kind    | form                                              | grants                                                                                                                                     |
-| ------- | ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `rpc:`  | `rpc:<method>` (friendly)                         | a service method (`member.list`, `audit.query`, `member.add`, `member.remove`, `role.set`, ownership-transfer `propose`/`cancel`/`status`) |
-| `repo:` | `repo:<collection>?action=create\|update\|delete` | a PDS-repo write (createRecord / putRecord / deleteRecord) on that collection                                                              |
-| `blob:` | `blob:<accept>` (e.g. `blob:image/*`, `blob:*/*`) | `uploadBlob` of a matching content type                                                                                                    |
+| kind    | form                                              | grants                                                                                                                                                                     |
+| ------- | ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `rpc:`  | `rpc:<method>` (friendly)                         | a service method (`member.list`, `audit.query`, `member.add`, `member.remove`, `role.set`, `settings.get`, `settings.set`, ownership-transfer `propose`/`cancel`/`status`) |
+| `repo:` | `repo:<collection>?action=create\|update\|delete` | a PDS-repo write (createRecord / putRecord / deleteRecord) on that collection                                                                                              |
+| `blob:` | `blob:<accept>` (e.g. `blob:image/*`, `blob:*/*`) | `uploadBlob` of a matching content type                                                                                                                                    |
 
 For `rpc:` scopes, pass the friendly `rpc:<method>` name — a key only ever calls the CGS it was minted on, so the service binds each scope to its own audience (`?aud=did:web:<host>%23certified_group_service`) before storing; you do **not** supply an `aud`, and the response echoes the stored **canonical** form. `repo:` and `blob:` scopes carry no `aud` and are stored as given. For a `repo:` write, the scope picks the collection + action; the caller's **role** still decides whose records may be touched (a member-issued key can only mutate records that member authored — `repo:` scopes have no own-vs-any axis).
 
@@ -1092,28 +1265,30 @@ Entries are ordered newest first (`id DESC`). The `detail` field is a JSON objec
 
 Every audited operation produces one of the following `action` strings. Denied operations use the same action value with `"result": "denied"` and an additional `reason` field in `detail`.
 
-| Action                      | Trigger                                                           | `detail` fields                                     |
-| --------------------------- | ----------------------------------------------------------------- | --------------------------------------------------- |
-| `group.register`            | Group created via `app.certified.group.register`                  | `{ handle }`                                        |
-| `group.import`              | Existing account imported via `app.certified.group.import`        | `{ handle }`                                        |
-| `member.add`                | Member added via `member.add`                                     | `{ memberDid, role }`                               |
-| `member.remove`             | Member removed via `member.remove`                                | `{ memberDid }`                                     |
-| `role.set`                  | Role changed via `role.set`                                       | `{ memberDid, previousRole, newRole }`              |
-| `admin.setOwner`            | Owner reassigned via the admin `setOwner` endpoint                | `{ newOwner, previousOwner, addedAsMember, noop? }` |
-| `ownershipTransfer.propose` | Ownership transfer proposed via `ownershipTransfer.propose`       | `{ proposedOwner, expiresAt }`                      |
-| `ownershipTransfer.accept`  | Transfer accepted; ownership moved via `ownershipTransfer.accept` | `{ newOwner, previousOwner }`                       |
-| `ownershipTransfer.cancel`  | Pending transfer cancelled via `ownershipTransfer.cancel`         | `{ proposedOwner, proposedBy }`                     |
-| `ownershipTransfer.status`  | Non-party status probe denied                                     | `{ reason }`                                        |
-| `keys.create`               | API key created                                                   | `{ createdKeyRef, name, scopes }`                   |
-| `keys.delete`               | API key revoked                                                   | `{ revokedKeyRef }`                                 |
-| `keys.list`                 | Unauthorized key-list attempt                                     | `{ reason }`                                        |
-| `createRecord`              | Record created (via `createRecord` or `putRecord` for a new rkey) | `{ collection, rkey }`                              |
-| `putOwnRecord`              | Caller updated a record they authored                             | `{ collection, rkey }`                              |
-| `putAnyRecord`              | Updated another member's record or wrote at an untracked key      | `{ collection, rkey }`                              |
-| `putRecord:profile`         | Group profile updated (`app.bsky.actor.profile` rkey `self`)      | `{ collection, rkey }`                              |
-| `deleteOwnRecord`           | Caller deleted a record they authored                             | `{ collection, rkey }`                              |
-| `deleteAnyRecord`           | Caller deleted another member's record                            | `{ collection, rkey }`                              |
-| `uploadBlob`                | Blob uploaded via `uploadBlob`                                    | _(none)_                                            |
+| Action                      | Trigger                                                           | `detail` fields                                          |
+| --------------------------- | ----------------------------------------------------------------- | -------------------------------------------------------- |
+| `group.register`            | Group created via `app.certified.group.register`                  | `{ handle }`                                             |
+| `group.import`              | Existing account imported via `app.certified.group.import`        | `{ handle }`                                             |
+| `member.add`                | Member added via `member.add`                                     | `{ memberDid, role }`                                    |
+| `member.remove`             | Member removed via `member.remove`                                | `{ memberDid, eraseHistory? }`                           |
+| `role.set`                  | Role changed via `role.set`                                       | `{ memberDid, previousRole, newRole }`                   |
+| `settings.set`              | Group settings changed via `settings.set`                         | `{ membershipVisibility, previousMembershipVisibility }` |
+| `settings.get`              | Denied settings read (permitted reads are not logged)             | `{ reason }`                                             |
+| `admin.setOwner`            | Owner reassigned via the admin `setOwner` endpoint                | `{ newOwner, previousOwner, addedAsMember, noop? }`      |
+| `ownershipTransfer.propose` | Ownership transfer proposed via `ownershipTransfer.propose`       | `{ proposedOwner, expiresAt }`                           |
+| `ownershipTransfer.accept`  | Transfer accepted; ownership moved via `ownershipTransfer.accept` | `{ newOwner, previousOwner }`                            |
+| `ownershipTransfer.cancel`  | Pending transfer cancelled via `ownershipTransfer.cancel`         | `{ proposedOwner, proposedBy }`                          |
+| `ownershipTransfer.status`  | Non-party status probe denied                                     | `{ reason }`                                             |
+| `keys.create`               | API key created                                                   | `{ createdKeyRef, name, scopes }`                        |
+| `keys.delete`               | API key revoked                                                   | `{ revokedKeyRef }`                                      |
+| `keys.list`                 | Unauthorized key-list attempt                                     | `{ reason }`                                             |
+| `createRecord`              | Record created (via `createRecord` or `putRecord` for a new rkey) | `{ collection, rkey }`                                   |
+| `putOwnRecord`              | Caller updated a record they authored                             | `{ collection, rkey }`                                   |
+| `putAnyRecord`              | Updated another member's record or wrote at an untracked key      | `{ collection, rkey }`                                   |
+| `putRecord:profile`         | Group profile updated (`app.bsky.actor.profile` rkey `self`)      | `{ collection, rkey }`                                   |
+| `deleteOwnRecord`           | Caller deleted a record they authored                             | `{ collection, rkey }`                                   |
+| `deleteAnyRecord`           | Caller deleted another member's record                            | `{ collection, rkey }`                                   |
+| `uploadBlob`                | Blob uploaded via `uploadBlob`                                    | _(none)_                                                 |
 
 **Denied entries** include the same `detail` fields as permitted entries, plus a `reason` string explaining why the operation was denied:
 

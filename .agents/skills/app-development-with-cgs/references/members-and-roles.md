@@ -8,11 +8,11 @@
 
 Every check is scoped to the group named by `repo`.
 
-| Role   | May do (within that group)                                                            |
-| ------ | ------------------------------------------------------------------------------------- |
-| member | create records, edit/delete **own** records, upload blobs, list members               |
-| admin  | + edit/delete **any** member's records, edit group profile, add/remove members, audit |
-| owner  | + set member/admin roles, propose ownership transfer                                  |
+| Role   | May do (within that group)                                                                            |
+| ------ | ----------------------------------------------------------------------------------------------------- |
+| member | create records, edit/delete **own** records, upload blobs, list members                               |
+| admin  | + edit/delete **any** member's records, edit group profile, add/remove members, audit, group settings |
+| owner  | + set member/admin roles, propose ownership transfer                                                  |
 
 ## Constraints (server-enforced — don't fight them)
 
@@ -69,6 +69,30 @@ NoPendingTransfer`, indistinguishable from nothing pending.
 in-handler identity check — role alone doesn't let a bystander act. Endpoint
 shapes and error tables:
 [api-reference.md#ownership-transfer](https://github.com/hypercerts-org/certified-group-service/blob/main/docs/api-reference.md#ownership-transfer).
+
+## Membership badges (written for you)
+
+The service publishes membership as `app.certified.badge.award` records in the
+**group's** repo (definition at the fixed key
+`at://<groupDid>/app.certified.badge.definition/2222222222222`, one award per
+membership period). Don't create, edit or delete them yourself — `member.add`,
+`member.remove` and `role.set` maintain them, and your edits would be
+overwritten.
+
+- `member.remove` **ends** the award (`validUntil`) by default; pass
+  `eraseHistory: true` to delete all of that member's awards. Erasing needs
+  admin/owner, **even for self-removal** — a plain member gets `403`.
+- `member.list` items carry `membershipAward: { uri, cid }` once published.
+- `settings.get` (member) / `settings.set` (admin) control
+  `membershipVisibility`: `public` (default), `memberChoice` (same records;
+  show the membership only after the member's own `app.certified.badge.response`
+  accepts it), `none` (no new awards).
+- Badge writes never fail the membership call. A group created before this
+  feature has no awards until an admin calls `settings.set` once with `public`
+  or `memberChoice` (idempotent backfill; it also retries failed writes).
+
+Shapes and lifecycle:
+[api-reference.md#membership-badges](https://github.com/hypercerts-org/certified-group-service/blob/main/docs/api-reference.md#membership-badges).
 
 ## Audit log
 

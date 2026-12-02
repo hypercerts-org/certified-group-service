@@ -58,7 +58,7 @@ path through the reference files below.
 | Wire the proxy agent; choose the write NSID; reads vs writes        | [references/proxy-and-records.md](references/proxy-and-records.md) |
 | Target a group: where `repo` goes, which `aud` to mint (#27)        | [references/targeting.md](references/targeting.md)                 |
 | Create a group (register vs import) or destroy one                  | [references/group-lifecycle.md](references/group-lifecycle.md)     |
-| Add/remove members, set roles, query the audit log                  | [references/members-and-roles.md](references/members-and-roles.md) |
+| Add/remove members, set roles, membership badges, audit log         | [references/members-and-roles.md](references/members-and-roles.md) |
 | List which groups a user belongs to                                 | [references/cross-group.md](references/cross-group.md)             |
 | Backend daemon access via API key (+ the querystring-`repo` gotcha) | [references/api-keys.md](references/api-keys.md)                   |
 | Check which version a deployment runs, and what the number means    | [references/versioning.md](references/versioning.md)               |

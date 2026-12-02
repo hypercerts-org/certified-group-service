@@ -97,12 +97,14 @@ Roles are compared numerically. A higher level grants all permissions of lower l
 | `deleteOwnRecord`   | member       | Delete records you authored                                  |
 | `putOwnRecord`      | member       | Edit records you authored                                    |
 | `member.list`       | member       | List group members                                           |
+| `settings.get`      | member       | Read the group settings                                      |
 | `putAnyRecord`      | admin        | Edit another member's record or write at an untracked key    |
 | `deleteAnyRecord`   | admin        | Delete any member's records                                  |
 | `putRecord:profile` | admin        | Edit the group's profile (`app.bsky.actor.profile` / `self`) |
 | `member.add`        | admin        | Add new members                                              |
 | `member.remove`     | admin        | Remove members (with restrictions)                           |
 | `audit.query`       | admin        | Query the audit log                                          |
+| `settings.set`      | admin        | Change the group settings (`membershipVisibility`)           |
 | `role.set`          | owner        | Change member roles                                          |
 | `group.destroy`     | owner        | Remove the group from the service (account left intact)      |
 
@@ -111,6 +113,7 @@ Roles are compared numerically. A higher level grants all permissions of lower l
 - **Cannot modify equal or higher roles**: An admin cannot remove another admin; only owners can
 - **Cannot assign roles above assignable set**: `member.add` only allows assigning `member` or `admin` — not `owner`
 - **Self-removal succeeds for non-owners**: Any non-owner member can remove themselves regardless of role. The owner cannot self-remove — the `CannotRemoveOwner` guard fires before the self-removal path; transfer ownership away first.
+- **Erasing badge history needs admin**: `member.remove` with `eraseHistory: true` deletes the member's [membership badge](#membership-badges) awards. Removing someone else already requires admin; for self-removal, which skips the role check, the handler requires the caller's own role to clear `member.remove` (admin) before it erases.
 - **Owner role is immutable**: `role.set` rejects both promoting a member to owner (`CannotPromoteToOwner`) and changing an existing owner's role (`CannotModifyOwner`); `member.remove` rejects removing an owner (`CannotRemoveOwner`). Each group has exactly one owner (initially the registrant). Ownership moves only through the dedicated two-phase [`ownershipTransfer.*`](api-reference.md#ownership-transfer) handshake (owner proposes, proposed member accepts) or the operator-only [`admin.setOwner`](api-reference.md#post-xrpcappcertifiedgroupadminsetowner) break-glass endpoint — never through `role.set`.
 - **Author-based record ownership**: `putRecord` and `deleteRecord` check the `group_record_authors` table to determine if the caller authored the record, then select the appropriate operation (`putOwnRecord` / `putAnyRecord` vs `putRecord:profile`, `deleteOwnRecord` vs `deleteAnyRecord`). Members can only edit or delete their own records. Writing at an untracked key first requires create access. Without `putAnyRecord` access (including the matching collection `update` scope for API keys), the write is create-only.
 
@@ -145,6 +148,12 @@ therefore run under a **per-group serialization boundary** (`OwnershipLock`,
 operations so one completes before the next begins. It is an in-process promise queue, consistent with the single-writer
 per-group SQLite model; identity and handle resolution stay outside it so no
 network call is made while it is held.
+
+[Membership badge](#membership-badges) writes use a second, separate instance of
+the same queue: each group's award writes are flushed one batch at a time, so two
+handlers never write the same award concurrently. A membership handler commits
+its SQLite change first and only then joins that queue; the queue never holds a
+membership write back.
 
 The boundary does not extend to `member.remove` and `role.set`, which mutate
 membership and invalidate a proposal whose party changed. `accept` therefore
@@ -266,6 +275,33 @@ A single-row table holding the current pending ownership proposal. Expiry is laz
 | `created_at`    | Proposal creation timestamp                |
 | `expires_at`    | Proposal expiry timestamp                  |
 
+#### `group_settings`
+
+A single-row table (`id` is always 1) of group-level settings. A group without a row has the defaults.
+
+| Column                            | Description                                                                             |
+| --------------------------------- | --------------------------------------------------------------------------------------- |
+| `membership_visibility`           | `public` (default), `memberChoice` or `none`                                            |
+| `membership_badge_definition_cid` | CID of the group's membership badge definition once written or adopted; null until then |
+| `updated_at`                      | Last change                                                                             |
+
+#### `membership_awards`
+
+What each membership badge award in the group's repo should say, and whether the repo has caught up. One row per membership period.
+
+| Column            | Description                                                                                        |
+| ----------------- | -------------------------------------------------------------------------------------------------- |
+| `rkey`            | Record key of the award (a TID, assigned before the first write)                                   |
+| `member_did`      | The member                                                                                         |
+| `role`            | Role to show in the award's `note`                                                                 |
+| `valid_from`      | When the membership began                                                                          |
+| `valid_until`     | When it ended; null while open. At most one open row per member (partial unique index)             |
+| `created_at`      | The award's `createdAt`                                                                            |
+| `cid`             | CID of the last written version; null until written                                                |
+| `revision`        | Bumped on every change to what the award should say                                                |
+| `synced_revision` | Revision last written to the repo; the award is pending while it is null or below `revision`       |
+| `erased`          | 1 when `eraseHistory` asked for the record's deletion; the row is dropped once the delete succeeds |
+
 ## PDS proxy layer
 
 ### Agent pool
@@ -299,7 +335,8 @@ The `AuditLogger` records every meaningful action in the per-group `group_audit_
 
 - All record operations (create, put, delete) — both permitted and denied
 - Blob uploads
-- Member management (add, remove)
+- Member management (add, remove, including `eraseHistory`)
+- Group settings changes
 - Role changes
 - Ownership-transfer operations and operator ownership reassignment
 - API-key creation and revocation, plus denied key-management attempts
@@ -316,6 +353,53 @@ Each log entry captures:
 - **Detail**: JSON object with additional context (e.g. `{ memberDid, role }` for member operations, `{ reason }` for denials)
 - **Tracing**: `jti` — the JWT ID for correlating with auth logs
 - **When**: `created_at` — ISO timestamp
+
+## Membership badges
+
+Code: `src/badges/membership.ts`. The service publishes membership as
+`app.certified.badge.definition` / `app.certified.badge.award` records (from the
+[hypercerts lexicon](https://github.com/hypercerts-org/hypercerts-lexicon)) in
+the group's own repo, written through the `PdsAgentPool` with the group's
+stored credentials. Record shapes and the user-visible lifecycle are in the
+[API reference](api-reference.md#membership-badges).
+
+**Desired state in SQLite, repo as a projection.** Membership handlers never
+write badge records directly. After their own change commits, they call
+`updateMembershipAwards`, which in one synchronous step brings
+`membership_awards` in line with `group_members` for the DIDs involved — open a
+row for a new member, rewrite the role, set `valid_until` on removal, mark rows
+`erased` — bumping `revision` on each change. It then flushes: every row whose
+`synced_revision` lags its `revision`, or that is marked `erased`, is written
+with `putRecord` (or `deleteRecord`). Writes are idempotent because each award's
+record key is fixed when its row is created.
+
+**Failures leave rows pending; they never fail the request.**
+`updateMembershipAwards` catches everything and logs. A row whose write fails
+keeps its old `synced_revision` and is picked up by the group's next flush —
+the next membership change, or `settings.set`. A write that succeeds while the
+row has changed underneath it records the revision it wrote, not the current
+one, so the newer change is still flushed. There is no background retry loop:
+the pending state is durable, and the next operation on the group picks it up.
+
+**Backfill and reconciliation.** `syncMembershipAwards` reconciles every
+current member and every DID with an open award, then flushes. `settings.set`
+runs it whenever the resulting visibility is `public` or `memberChoice`. It is
+idempotent and is how groups that predate this feature get their awards. It is
+never run automatically at startup.
+
+**Visibility `none`** opens no new rows, and the flush publishes no new or
+updated open awards. Existing rows still track role changes and removals in
+SQLite, and switching back runs `syncMembershipAwards`, which opens the missing
+rows and publishes the current state. Ending an already-published award and
+erasing are still flushed under `none`, so no published record keeps claiming a
+membership that has ended.
+
+**The definition** sits at a fixed record key, `2222222222222` (the zero TID;
+the lexicon requires a TID key), so its URI follows from the group DID. It is
+written at `register` / `import` and otherwise before the group's first award.
+If a membership definition already exists at that key it is adopted, not
+rewritten, so awards that reference its CID stay valid. Its CID is cached in
+`group_settings`.
 
 ## Group lifecycle
 

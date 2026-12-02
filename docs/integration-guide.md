@@ -454,7 +454,8 @@ The target group is named by the `repo` field. `member.list` is a query, so
 const {
   data: { members, cursor },
 } = await groupAgent.call('app.certified.group.member.list', { repo: groupDid, limit: 50 })
-// members: [{ did, role, addedBy, addedAt }, ...]
+// members: [{ did, role, addedBy, addedAt, membershipAward? }, ...]
+// membershipAward: { uri, cid } of the member's current badge award, when published
 
 // Add a member (requires admin)
 // Returns: { memberDid, role, addedBy, addedAt }
@@ -465,11 +466,21 @@ await groupAgent.call(
   { encoding: 'application/json' },
 )
 
-// Remove a member (requires admin, or any role for self-removal)
+// Remove a member (requires admin, or any role for self-removal).
+// Their membership badge award is ended (validUntil set) and stays as history.
 await groupAgent.call(
   'app.certified.group.member.remove',
   {},
   { repo: groupDid, memberDid: 'did:plc:targetmember' },
+  { encoding: 'application/json' },
+)
+
+// Remove a member and delete every membership badge award they ever had
+// (requires admin or owner, also when removing yourself)
+await groupAgent.call(
+  'app.certified.group.member.remove',
+  {},
+  { repo: groupDid, memberDid: 'did:plc:targetmember', eraseHistory: true },
   { encoding: 'application/json' },
 )
 
@@ -482,6 +493,59 @@ await groupAgent.call(
   { encoding: 'application/json' },
 )
 ```
+
+## Membership badges
+
+The group service publishes membership as public badge records in the
+**group's own repo**: one `app.certified.badge.definition` per group (at the
+fixed key `2222222222222`, so its URI is
+`at://<groupDid>/app.certified.badge.definition/2222222222222`) and one
+`app.certified.badge.award` per membership period, with the member as
+`subject`, the role in `note` (admins and owners only) and the join time in
+`validFrom`. Removing a member sets `validUntil`; `eraseHistory: true` deletes
+the awards instead. You do not write these records yourself — the service does,
+with the group's credentials, as part of `member.add`, `member.remove`,
+`role.set` and group registration. Record shapes and the full lifecycle:
+[API reference → Membership badges](./api-reference.md#membership-badges).
+
+Whether awards are written is the group setting `membershipVisibility`:
+
+```typescript
+// Read it (any member) — repo in the querystring
+const {
+  data: { membershipVisibility },
+} = await groupAgent.call('app.certified.group.settings.get', { repo: groupDid })
+// 'public' (default) | 'memberChoice' | 'none'
+
+// Change it (requires admin). Setting public or memberChoice also backfills
+// awards for current members who have none, and retries failed writes.
+// Returns: { groupDid, membershipVisibility, membershipAwards?: { backfilled, written, pending } }
+await groupAgent.call(
+  'app.certified.group.settings.set',
+  {},
+  { repo: groupDid, membershipVisibility: 'memberChoice' },
+  { encoding: 'application/json' },
+)
+```
+
+| Value          | What the service writes                                                          | What your app should show                                                                                    |
+| -------------- | -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `public`       | An award for every member                                                        | The membership                                                                                               |
+| `memberChoice` | An award for every member — the same records as `public`                         | The membership only once the member has accepted it with an `app.certified.badge.response` in their own repo |
+| `none`         | No new awards; existing awards stay; removals still end already-published awards | Nothing new                                                                                                  |
+
+Things to know:
+
+- **Badge writes never fail a membership change.** If the group's PDS is down,
+  `member.add` still returns 200 and the award is written on a later membership
+  change or `settings.set`. `member.list` shows `membershipAward` only once an
+  award has actually been published.
+- **Groups created before membership badges** have no awards until an admin
+  calls `settings.set` once with `public` or `memberChoice`. That call is
+  idempotent; it is the backfill.
+- **Don't edit these records through `repo.putRecord` / `repo.deleteRecord`.**
+  The service tracks what each award should say and would overwrite your edit
+  on its next write.
 
 ## Querying the audit log
 
@@ -553,6 +617,7 @@ Destroy is **lossy and irreversible** — plan for it before calling:
 
 - **Export the audit log first if you need it.** `app.certified.group.audit.query` works only while the group lives; destroy deletes the audit log along with the rest of the per-group data. The destroy itself is not written to that log (it is deleted in the same step) — only to the service's operational log.
 - **Re-import resurrects the account, not the group's history.** You can `app.certified.group.import` the surviving account, but the group starts with no authorship history. Records still on the group's PDS are untracked. A `putRecord` caller with create access but without `putAnyRecord` access can only write at an unused key. Updating a surviving record requires both permissions.
+- **Membership badges are left in place.** Destroy neither ends nor deletes the group's badge awards. Remove members first if open awards should not outlive the group. A later re-import reuses the badge definition but opens a new award for the owner.
 - **Clean up the DID document and app password yourself.** For `register`-created groups the `certified_group` entry in the DID document is left in place — remove it as the DID controller if you no longer want requests routed to the service. The stored app password is likewise not revoked at the PDS (the service cannot); revoke it directly against the account if that matters.
 
 ## Error handling
@@ -590,6 +655,8 @@ All error responses follow this shape:
 | `app.certified.group.member.remove`             | procedure | admin/self    | Remove a member                                                   |
 | `app.certified.group.member.list`               | query     | member        | List members with pagination                                      |
 | `app.certified.group.role.set`                  | procedure | owner         | Change a member's role                                            |
+| `app.certified.group.settings.get`              | query     | member        | Read the group settings (`membershipVisibility`)                  |
+| `app.certified.group.settings.set`              | procedure | admin         | Change the group settings; backfills membership badges            |
 | `app.certified.group.destroy`                   | procedure | owner         | Remove the group from the service                                 |
 | `app.certified.group.audit.query`               | query     | admin         | Query the audit log                                               |
 | `app.certified.group.ownershipTransfer.propose` | procedure | owner         | Propose an ownership transfer                                     |
@@ -606,23 +673,24 @@ All error responses follow this shape:
 
 Roles are **per-group**, not global. A user can be an owner of one group, a member of another, and not part of a third. Every permission check is scoped to a single group — the one named by the request's `repo` field (legacy callers still name it via the JWT's `aud` claim; see [#27 migration](#migrating-from-the-legacy-aud-form-27)).
 
-| Role       | Can do (within that group)                                                                                   |
-| ---------- | ------------------------------------------------------------------------------------------------------------ |
-| _(anyone)_ | Read records (`getRecord`, `listRecords`) — reads go to the PDS, not the group service                       |
-| **member** | Create records, edit/delete own records, upload blobs, list members                                          |
-| **admin**  | Everything above + edit/delete any member's records, edit group profile, add/remove members, query audit log |
-| **owner**  | Everything above + change member/admin roles and initiate ownership transfer                                 |
+| Role       | Can do (within that group)                                                                                                                                          |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| _(anyone)_ | Read records (`getRecord`, `listRecords`) — reads go to the PDS, not the group service                                                                              |
+| **member** | Create records, edit/delete own records, upload blobs, list members, read group settings                                                                            |
+| **admin**  | Everything above + edit/delete any member's records, edit group profile, add/remove members, query audit log, change group settings, erase a member's badge history |
+| **owner**  | Everything above + change member/admin roles and initiate ownership transfer                                                                                        |
 
 Key constraints:
 
 - Admins can add members at `member` or `admin` level — but not at or above their own role
 - Admins can remove members below their own role level
-- Any member can remove themselves (self-removal), using a JWT or a key with the `member.remove` scope
+- Any member can remove themselves (self-removal), using a JWT or a key with the `member.remove` scope. Only an admin or owner may pass `eraseHistory: true`, also when removing themselves
 - `member.remove` and `role.set` cannot remove, demote, or otherwise change an owner
 - `member.add` and `role.set` can only assign `member` or `admin`; the owner role cannot be assigned through those endpoints
 - Ownership transfer is a separate propose/accept flow; `accept` requires a DID-authenticated JWT, not an API key. The operator-only `admin.setOwner` endpoint can also reassign ownership, demoting the previous owner.
 - API-key-authenticated callers cannot create, list, or revoke API keys; JWT-authenticated members can use those endpoints
 - API-key-authenticated callers can call `member.add`, `member.remove` (including self-removal) and `role.set` only with the matching `rpc:` scope, and only as far as the issuing member's role allows. A key without the scope gets `403 Forbidden`. Key callers put `repo` on the querystring. An `rpc:*` key covers all three.
+- `settings.get` and `settings.set` are key-accessible with the matching `rpc:` scope; `settings.set` needs an admin- or owner-issued key.
 
 `*` Ownership-transfer `accept` and `cancel` have a member role floor, but their handlers apply additional identity checks: only the proposed owner can accept, and only the current owner or proposed owner can cancel.
 
