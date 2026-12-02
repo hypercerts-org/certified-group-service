@@ -5,8 +5,11 @@
  * boot-time retry.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
+import { promises as fs } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import request from 'supertest'
-import { sql, type Kysely } from 'kysely'
+import { FileMigrationProvider, Migrator, sql, type Kysely } from 'kysely'
 import { createTestContext, createTestApp, mockAuth, seedMember } from './helpers/mock-server.js'
 import { FakePds } from './helpers/fake-pds.js'
 import memberAddHandler from '../src/api/member/add.js'
@@ -538,6 +541,49 @@ describe('membership badge lifecycle', () => {
       expect(plainTextName('a'.repeat(100))).toBe('a'.repeat(100))
       expect(plainTextName('😀'.repeat(150))).toBe(`${'😀'.repeat(99)}…`)
     })
+  })
+
+  it('a group that predates badges, where apps wrote award records, gets awards without listing them', async () => {
+    // Endorsement awards written through the repo endpoints: more than a
+    // takeover may list.
+    membershipBadgeLimits.adoptMaxListed = 3
+    for (let i = 0; i < 4; i++) {
+      pds.put(BADGE_AWARD_COLLECTION, `3kendorse000${i}`, {
+        $type: BADGE_AWARD_COLLECTION,
+        badge: { uri: `at://${GROUP}/app.certified.badge.definition/3kendorsedef0`, cid: 'x' },
+        subject: { $type: DID_TYPE, did: ALICE },
+        createdAt: '2025-01-01T00:00:00.000Z',
+      })
+    }
+    // The group as it was before migration 006, with its authorship rows.
+    const migrator = new Migrator({
+      db: groupDb,
+      provider: new FileMigrationProvider({
+        fs,
+        path: { join },
+        migrationFolder: join(
+          dirname(fileURLToPath(import.meta.url)),
+          '../src/db/migrations/group',
+        ),
+      }),
+    })
+    expect((await migrator.migrateTo('005_pending_ownership_transfer')).error).toBeUndefined()
+    await groupDb
+      .insertInto('group_record_authors')
+      .values({
+        record_uri: `at://${GROUP}/${BADGE_AWARD_COLLECTION}/3kendorse0000`,
+        author_did: ADMIN,
+        collection: BADGE_AWARD_COLLECTION,
+      })
+      .execute()
+    expect((await migrator.migrateToLatest()).error).toBeUndefined()
+
+    await seedMember(groupDb, ALICE, 'member', OWNER)
+    await updateMembershipAwards(ctx, GROUP, { reconcile: [ALICE] })
+    await membershipBadgeWorkIdle()
+    expect(pds.calls.filter((c) => c.op === 'listRecords')).toEqual([])
+    expect(awardPuts()).toHaveLength(1)
+    expect(awardOf(ALICE).filter((a) => a.rkey.startsWith('3kendorse'))).toHaveLength(4)
   })
 
   describe('re-import: award records an earlier registration left behind', () => {

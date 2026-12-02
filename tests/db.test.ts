@@ -267,52 +267,20 @@ describe('migrations', () => {
       .insertInto('group_members')
       .values({ member_did: 'did:plc:owner', role: 'owner', added_by: 'did:plc:owner' })
       .execute()
-    // A record a member wrote in another collection changes nothing.
+    // Award records apps or members wrote through the repo endpoints
+    // (endorsements, mostly) change nothing: listing them all could never end.
     await db
       .insertInto('group_record_authors')
       .values({
-        record_uri: 'at://did:plc:group/app.certified.badge.definition/3kaaaaaaaaaaa',
+        record_uri: 'at://did:plc:group/app.certified.badge.award/3kaaaaaaaaaaa',
         author_did: 'did:plc:owner',
-        collection: 'app.certified.badge.definition',
+        collection: 'app.certified.badge.award',
       })
       .execute()
     expect((await migrator.migrateToLatest()).error).toBeUndefined()
     expect(
       await db.selectFrom('group_settings').select('membership_awards_adopted').execute(),
     ).toEqual([{ membership_awards_adopted: 1 }])
-    await db.destroy()
-  })
-
-  it('migration 006 leaves the takeover to run where a member wrote an award record', async () => {
-    const { db } = await createTestGroupDb()
-    const migrator = new Migrator({
-      db,
-      provider: new FileMigrationProvider({
-        fs,
-        path: { join },
-        migrationFolder: join(
-          dirname(fileURLToPath(import.meta.url)),
-          '../src/db/migrations/group',
-        ),
-      }),
-    })
-    expect((await migrator.migrateTo('005_pending_ownership_transfer')).error).toBeUndefined()
-    await db
-      .insertInto('group_members')
-      .values({ member_did: 'did:plc:alice', role: 'member', added_by: 'did:plc:owner' })
-      .execute()
-    // Planted through the repo endpoints before they refused membership awards.
-    await db
-      .insertInto('group_record_authors')
-      .values({
-        record_uri: 'at://did:plc:group/app.certified.badge.award/3kaaaaaaaaaaa',
-        author_did: 'did:plc:alice',
-        collection: 'app.certified.badge.award',
-      })
-      .execute()
-    expect((await migrator.migrateToLatest()).error).toBeUndefined()
-    // No row: not adopted, so the takeover runs and deletes the forgery.
-    expect(await db.selectFrom('group_settings').selectAll().execute()).toEqual([])
     await db.destroy()
   })
 
