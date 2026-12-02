@@ -32,6 +32,7 @@ import {
   syncMembershipAwards,
   updateMembershipAwards,
 } from '../src/badges/membership.js'
+import { runOnQueue } from '../src/badges/flush.js'
 import type { AppContext } from '../src/context.js'
 import type { GlobalDatabase, GroupDatabase } from '../src/db/schema.js'
 
@@ -320,6 +321,26 @@ describe('membership badge lifecycle', () => {
     })
   })
 
+  it('a long flush pauses at its time limit, lets queued work in, then carries on', async () => {
+    membershipBadgeLimits.flushBudgetMs = 100
+    const many = Array.from({ length: 10 }, (_, i) => `did:plc:slow${i}`)
+    for (const did of many) await seedMember(groupDb, did, 'member', OWNER)
+    pds.beforeWrite = async (_op, input) => {
+      if (input.collection === BADGE_AWARD_COLLECTION) {
+        await new Promise((resolve) => setTimeout(resolve, 30))
+      }
+    }
+    await updateMembershipAwards(ctx, GROUP, { reconcile: many })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    // Queued behind the flush: runs once it pauses, not after every write.
+    const writtenWhenRun = await runOnQueue(GROUP, async () => awardPuts().length)
+    expect(writtenWhenRun).toBeGreaterThan(0)
+    expect(writtenWhenRun).toBeLessThan(many.length)
+    await membershipBadgeWorkIdle()
+    expect(awards()).toHaveLength(many.length)
+    expect((await rows()).every((r) => r.synced_revision === r.revision)).toBe(true)
+  })
+
   it('skips a row that is gone by the time the flush reaches it', async () => {
     await seedMember(groupDb, ALICE, 'member', OWNER)
     await seedMember(groupDb, BOB, 'member', OWNER)
@@ -546,6 +567,29 @@ describe('membership badge lifecycle', () => {
       })
     })
 
+    it('applies an eraseHistory made before the takeover to the records it then finds', async () => {
+      membershipBadgeLimits.adoptBackoffMs = 0
+      seedAward('3kaaaaaaaaa3a', GONE, { validUntil: '2025-06-01T00:00:00.000Z' })
+      seedAward('3kaaaaaaaaa3b', GONE)
+      seedAward('3kaaaaaaaaa3c', FORMER, { validUntil: '2025-06-01T00:00:00.000Z' })
+      pds.failing.add('listRecords')
+      await finalize()
+      await seedMember(groupDb, GONE, 'member', FOUNDER)
+      await updateMembershipAwards(ctx, NEW_GROUP, { reconcile: [GONE] })
+      await membershipBadgeWorkIdle()
+      // Removed with eraseHistory while the repo still cannot be read.
+      await groupDb.deleteFrom('group_members').where('member_did', '=', GONE).execute()
+      await updateMembershipAwards(ctx, NEW_GROUP, { erase: [GONE] })
+      await membershipBadgeWorkIdle()
+
+      pds.failing.delete('listRecords')
+      await flushMembershipAwards(ctx, NEW_GROUP)
+      expect(awardOf(GONE, NEW_GROUP)).toEqual([])
+      expect((await rows()).filter((r) => r.member_did === GONE)).toEqual([])
+      // Someone else's history is untouched.
+      expect(awardOf(FORMER, NEW_GROUP)).toHaveLength(1)
+    })
+
     it('reads the repo once, before the first award write, and pages through it', async () => {
       for (let i = 0; i < 120; i++) {
         seedAward(`3kccccccc${String(i).padStart(4, 'a')}`, `did:plc:past${i}`, {
@@ -604,12 +648,22 @@ describe('membership badge lifecycle', () => {
       expect(warnings.some((w) => /awards that members wrote/.test(w.msg))).toBe(true)
     })
 
-    it('writes no award while the repo cannot be read, then catches up', async () => {
+    it('writes no award while the repo cannot be read, backs off, then catches up', async () => {
+      membershipBadgeLimits.adoptBackoffMs = 40
       seedAward('3kaaaaaaaaa2a', FOUNDER, { note: 'owner' })
       pds.failing.add('listRecords')
       await finalize()
       expect(awardPuts()).toHaveLength(0)
-      expect(warnings.some((w) => /could not read existing award records/.test(w.msg))).toBe(true)
+      const [failed] = warnings.filter((w) => /could not read existing award records/.test(w.msg))
+      expect(failed.obj).toMatchObject({ groupDid: NEW_GROUP, retryInMs: 40 })
+
+      // Not listed again during the back-off, even once the PDS is back.
+      pds.failing.delete('listRecords')
+      const lists = () => pds.calls.filter((c) => c.op === 'listRecords').length
+      const listedSoFar = lists()
+      expect(await flushMembershipAwards(ctx, NEW_GROUP)).toEqual({ written: 0, pending: 1 })
+      expect(lists()).toBe(listedSoFar)
+      await new Promise((resolve) => setTimeout(resolve, 50))
 
       pds.failing.delete('listRecords')
       expect(await flushMembershipAwards(ctx, NEW_GROUP)).toEqual({ written: 1, pending: 0 })

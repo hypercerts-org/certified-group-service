@@ -14,15 +14,27 @@ export const membershipBadgeLimits = {
    * waiting for the group's queue, ending awards and writing them.
    */
   destroyBudgetMs: 30_000,
+  /**
+   * A flush starts no new write after this long; whatever is left is flushed by
+   * a fresh job at the back of the group's queue, so other queued work gets in.
+   */
+  flushBudgetMs: 60_000,
   /** Pause between groups in the boot-time retry pass. */
   bootRetryPauseMs: 250,
-  /** Upper bound on the boot-time retry of any one group. */
+  /**
+   * Upper bound on the boot-time retry of any one group, counted from when the
+   * pass reaches it: waiting for the group's queue, then flushing.
+   */
   bootRetryGroupBudgetMs: 60_000,
-  /** Most listRecords pages read when taking over a repo's existing awards. */
-  adoptMaxPages: 100,
+  /** Most listRecords requests made when taking over a repo's existing awards. */
+  adoptMaxPages: 500,
+  /** Most award records (of any kind) listed when taking over. */
+  adoptMaxListed: 10_000,
+  /** Most bytes of membership award data kept in memory during a takeover. */
+  adoptMaxRetainedBytes: 4 * 1024 * 1024,
   /** Upper bound on taking over a repo's existing awards. */
   adoptBudgetMs: 60_000,
-  /** Wait before retrying a takeover that hit one of the bounds above (doubles, capped). */
+  /** Wait before retrying a takeover that failed for any reason (doubles, capped). */
   adoptBackoffMs: 60_000,
   adoptBackoffMaxMs: 3_600_000,
   /** A sync re-reads the definition at most this often per group. */

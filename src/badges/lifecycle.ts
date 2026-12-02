@@ -9,11 +9,14 @@ import { adoptionBackoff } from './takeover.js'
 import {
   retiringGroups,
   retiredGroups,
-  runOnQueue,
+  runOnQueueBefore,
   inBackground,
   scheduleMembershipFlush,
   flushLocked,
 } from './flush.js'
+
+/** Rows per statement when a list of keys goes into `IN (...)`. */
+const BATCH = 500
 
 export interface SyncResult {
   /** Awards opened for current members who had none. */
@@ -169,7 +172,7 @@ export interface MembershipBadgeTeardown {
   /** The destroy committed: drop any badge work for the group from now on. */
   commit(): void
   /** The destroy failed: reopen the awards it ended and resume normal work. */
-  abort(): Promise<void>
+  abort(): void
 }
 
 /**
@@ -193,61 +196,54 @@ export async function endMembershipAwardsForDestroy(
 ): Promise<MembershipBadgeTeardown> {
   const deadline = Date.now() + membershipBadgeLimits.destroyBudgetMs
   retiringGroups.add(groupDid)
-  const ended: { rkeys: string[]; at: string } = { rkeys: [], at: '' }
-  let started = false
-  let cancelled = false
+  /** The rows this ended, with the member's `added_at` when it did. */
+  const ended = new Map<string, { memberDid: string; addedAt: string }>()
+  let endedAt = ''
 
-  const job = runOnQueue(groupDid, async () => {
-    if (cancelled) return
-    started = true
-    const groupDb = ctx.groupDbs.get(groupDid)
-    const at = new Date().toISOString()
-    const rows = await groupDb
-      .updateTable('membership_awards')
-      .set({ valid_until: at, revision: sql`revision + 1` })
-      .where('valid_until', 'is', null)
-      .where('erased', '=', 0)
-      .where('synced_revision', 'is not', null)
-      .returning('rkey')
-      .execute()
-    ended.at = at
-    ended.rkeys = rows.map((r) => r.rkey)
-    const { pending } = await flushLocked(ctx, groupDid, { publishedOnly: true, deadline })
-    if (pending > 0) {
-      ctx.logger.warn(
-        { groupDid, pending },
-        'membership badge: group destroyed with award writes still pending',
-      )
-    }
-  })
-
-  let timer: ReturnType<typeof setTimeout> | undefined
-  const timedOut = new Promise<'timeout'>((resolve) => {
-    timer = setTimeout(() => resolve('timeout'), Math.max(0, deadline - Date.now()))
-  })
-  const outcome = await Promise.race([
-    job.then(
-      () => 'done' as const,
-      (err: unknown) => {
-        ctx.logger.warn({ err, groupDid }, 'membership badge: could not end awards before destroy')
-        return 'failed' as const
-      },
-    ),
-    timedOut,
-  ])
-  clearTimeout(timer)
-  if (outcome === 'timeout') {
-    if (started) {
-      // Already writing: the flush stops at the deadline, and every call is cut
-      // to the time left, so this returns promptly.
-      await job.catch(() => {})
-    } else {
-      cancelled = true
+  try {
+    const outcome = await runOnQueueBefore(groupDid, deadline, async () => {
+      const groupDb = ctx.groupDbs.get(groupDid)
+      endedAt = new Date().toISOString()
+      const rows = await groupDb
+        .updateTable('membership_awards')
+        .set({ valid_until: endedAt, revision: sql`revision + 1` })
+        .where('valid_until', 'is', null)
+        .where('erased', '=', 0)
+        .where('synced_revision', 'is not', null)
+        .returning(['rkey', 'member_did'])
+        .execute()
+      for (let i = 0; i < rows.length; i += BATCH) {
+        const batch = rows.slice(i, i + BATCH)
+        const members = await groupDb
+          .selectFrom('group_members')
+          .select(['member_did', 'added_at'])
+          .where(
+            'member_did',
+            'in',
+            batch.map((r) => r.member_did),
+          )
+          .execute()
+        const addedAt = new Map(members.map((m) => [m.member_did, m.added_at]))
+        for (const r of batch) {
+          ended.set(r.rkey, { memberDid: r.member_did, addedAt: addedAt.get(r.member_did) ?? '' })
+        }
+      }
+      const { pending } = await flushLocked(ctx, groupDid, { publishedOnly: true, deadline })
+      if (pending > 0) {
+        ctx.logger.warn(
+          { groupDid, pending },
+          'membership badge: group destroyed with award writes still pending',
+        )
+      }
+    })
+    if (!outcome.ran) {
       ctx.logger.warn(
         { groupDid },
         'membership badge: group destroyed before its badge queue was free; awards not ended',
       )
     }
+  } catch (err) {
+    ctx.logger.warn({ err, groupDid }, 'membership badge: could not end awards before destroy')
   }
 
   return {
@@ -257,30 +253,10 @@ export async function endMembershipAwardsForDestroy(
       adoptionBackoff.delete(groupDid)
       definitionVerifiedAt.delete(groupDid)
     },
-    async abort() {
-      cancelled = true
+    abort() {
       retiringGroups.delete(groupDid)
       try {
-        if (ended.rkeys.length > 0) {
-          // Reopen what the destroy ended — unless the member has left since, or
-          // has another open award by now.
-          await ctx.groupDbs
-            .get(groupDid)
-            .updateTable('membership_awards')
-            .set({ valid_until: null, revision: sql`revision + 1` })
-            .where('rkey', 'in', ended.rkeys)
-            .where('valid_until', '=', ended.at)
-            .where('erased', '=', 0)
-            .where(
-              sql<boolean>`EXISTS (SELECT 1 FROM group_members m
-                 WHERE m.member_did = membership_awards.member_did)`,
-            )
-            .where(
-              sql<boolean>`NOT EXISTS (SELECT 1 FROM membership_awards o
-                 WHERE o.member_did = membership_awards.member_did AND o.valid_until IS NULL)`,
-            )
-            .execute()
-        }
+        reopenAfterFailedDestroy(ctx, groupDid, ended, endedAt)
       } catch (err) {
         ctx.logger.error(
           { err, groupDid },
@@ -293,8 +269,55 @@ export async function endMembershipAwardsForDestroy(
 }
 
 /**
+ * Undo what a failed destroy did to the awards: reopen each award it ended,
+ * with the member's current role, unless the member has left since or left and
+ * came back (a new membership period, which gets its own award). An award a
+ * membership change opened meanwhile — the ended one made it look as if the
+ * member had none — was never published (nothing is while a group is being
+ * torn down) and is dropped in favour of the reopened one.
+ */
+function reopenAfterFailedDestroy(
+  ctx: AppContext,
+  groupDid: string,
+  ended: Map<string, { memberDid: string; addedAt: string }>,
+  endedAt: string,
+): void {
+  if (ended.size === 0) return
+  const raw = ctx.groupDbs.getRaw(groupDid)
+  const member = raw.prepare(`SELECT role, added_at FROM group_members WHERE member_did = ?`)
+  const stillEnded = raw.prepare(
+    `SELECT 1 FROM membership_awards WHERE rkey = ? AND valid_until = ? AND erased = 0`,
+  )
+  const publishedOpen = raw.prepare(
+    `SELECT 1 FROM membership_awards
+      WHERE member_did = ? AND valid_until IS NULL AND synced_revision IS NOT NULL`,
+  )
+  const dropUnpublishedOpen = raw.prepare(
+    `DELETE FROM membership_awards
+      WHERE member_did = ? AND valid_until IS NULL AND synced_revision IS NULL AND erased = 0`,
+  )
+  const reopen = raw.prepare(
+    `UPDATE membership_awards SET valid_until = NULL, role = ?, revision = revision + 1
+      WHERE rkey = ?`,
+  )
+  const entries = [...ended]
+  for (let i = 0; i < entries.length; i += BATCH) {
+    raw.transaction(() => {
+      for (const [rkey, { memberDid, addedAt }] of entries.slice(i, i + BATCH)) {
+        const now = member.get(memberDid) as { role: string; added_at: string } | undefined
+        if (!now || now.added_at !== addedAt) continue
+        if (!stillEnded.get(rkey, endedAt) || publishedOpen.get(memberDid)) continue
+        dropUnpublishedOpen.run(memberDid)
+        reopen.run(now.role, rkey)
+      }
+    })()
+  }
+}
+
+/**
  * Boot-time retry: flush every group that has pending award rows, one group at
- * a time with a pause between them, each bounded by `bootRetryGroupBudgetMs`.
+ * a time with a pause between them, each bounded by `bootRetryGroupBudgetMs`
+ * from when the pass reaches it, the wait for the group's queue included.
  * Retries writes that failed before the restart; it opens no new awards (that
  * is `settings.set`). Never throws.
  */
@@ -305,12 +328,23 @@ export async function retryPendingMembershipAwards(
   for (const groupDid of groupDids) {
     try {
       if ((await countPending(ctx.groupDbs.get(groupDid))) === 0) continue
-      // Bounded per group, so one slow or hostile PDS cannot hold up the rest.
+      // Bounded per group — the wait for its queue included — so one slow or
+      // hostile PDS cannot hold up the rest. A group whose queue stays busy is
+      // left to a flush queued behind that work, which the pass does not wait for.
       const deadline = Date.now() + membershipBadgeLimits.bootRetryGroupBudgetMs
-      const { written, pending } = await runOnQueue(groupDid, () =>
+      const outcome = await runOnQueueBefore(groupDid, deadline, () =>
         flushLocked(ctx, groupDid, { deadline }),
       )
-      ctx.logger.info({ groupDid, written, pending }, 'membership badge: retried pending awards')
+      if (outcome.ran) {
+        const { written, pending } = outcome.value
+        ctx.logger.info({ groupDid, written, pending }, 'membership badge: retried pending awards')
+      } else {
+        scheduleMembershipFlush(ctx, groupDid)
+        ctx.logger.warn(
+          { groupDid },
+          'membership badge: boot retry skipped a group whose badge queue stayed busy; flush queued',
+        )
+      }
     } catch (err) {
       ctx.logger.error({ err, groupDid }, 'membership badge: boot retry failed')
     }

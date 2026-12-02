@@ -82,7 +82,7 @@ export default function (server: Server, ctx: AppContext) {
           await trx.deleteFrom('groups').where('did', '=', groupDid).execute()
         })
       } catch (err) {
-        await badges.abort()
+        badges.abort()
         throw err
       }
       badges.commit()

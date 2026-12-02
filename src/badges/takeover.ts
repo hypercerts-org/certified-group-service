@@ -11,8 +11,9 @@ import {
 } from './records.js'
 import { readSettings } from './settings.js'
 import { membershipBadgeLimits, pdsCall } from './pds.js'
+import { ResponseTooLargeError } from '../pds/limited-fetch.js'
 
-/** Records per listRecords page requested during a takeover. */
+/** Records per listRecords page requested during a takeover, at most. */
 const LIST_PAGE_SIZE = 100
 
 /** A takeover stopped at one of its bounds: the PDS is misbehaving, or hostile. */
@@ -23,7 +24,8 @@ interface ExistingAward {
   rkey: string
   cid: string
   subject: string
-  note: unknown
+  /** The role its note names: `admin`, `owner` or `member`. */
+  role: string
   validFrom: string | undefined
   /** undefined: open; null: it claims an end, but not a valid datetime. */
   validUntil: string | null | undefined
@@ -46,12 +48,17 @@ function isCid(value: unknown): value is string {
   }
 }
 
+function roleFromNote(note: unknown): string {
+  return note === 'admin' || note === 'owner' ? note : 'member'
+}
+
 /**
  * The fields a takeover needs from one listed record, or null when the record is
  * not a membership award of this group: it must sit in this repo's award
  * collection under a valid key, cite exactly the group's definition URI, and
- * name a valid DID as subject. Everything else on the record is dropped here, so
- * what a takeover keeps in memory is small whatever the PDS sends.
+ * name a valid DID as subject. Only short, validated strings are kept — the
+ * note is reduced to a role — so each kept record is a few hundred bytes at
+ * most, whatever the PDS sends.
  */
 function existingAward(record: unknown, groupDid: string): ExistingAward | null {
   const r = record as { uri?: unknown; cid?: unknown; value?: unknown } | null
@@ -70,7 +77,7 @@ function existingAward(record: unknown, groupDid: string): ExistingAward | null 
     rkey: at.rkey,
     cid: r.cid,
     subject,
-    note: value.note,
+    role: roleFromNote(value.note),
     validFrom: datetimeOrUndefined(value.validFrom),
     validUntil:
       value.validUntil === undefined ? undefined : (datetimeOrUndefined(value.validUntil) ?? null),
@@ -78,11 +85,35 @@ function existingAward(record: unknown, groupDid: string): ExistingAward | null 
   }
 }
 
+/** Rough heap cost of one kept record: its strings plus object overhead. */
+function retainedBytes(a: ExistingAward): number {
+  return (
+    128 +
+    2 *
+      (a.rkey.length +
+        a.cid.length +
+        a.subject.length +
+        a.role.length +
+        (a.validFrom?.length ?? 0) +
+        (a.validUntil?.length ?? 0) +
+        (a.createdAt?.length ?? 0))
+  )
+}
+
+function isResponseTooLarge(err: unknown): boolean {
+  return (
+    err instanceof ResponseTooLargeError ||
+    (err as { cause?: unknown } | null)?.cause instanceof ResponseTooLargeError
+  )
+}
+
 /**
  * Every membership award in the group's repo, listed page by page and filtered
- * as it goes. Bounded: at most `adoptMaxPages` pages, a page no larger than
+ * as it goes. Bounded: at most `adoptMaxPages` requests, `adoptMaxListed`
+ * records listed, `adoptMaxRetainedBytes` of kept data, a page no larger than
  * requested, a cursor that never repeats, and `deadline` overall — breaking any
- * of them throws {@link AdoptionLimitError}.
+ * of them throws {@link AdoptionLimitError}. A page refused as too large (the
+ * pool's response cap) is asked for again with half the records, down to one.
  */
 async function listExistingAwards(
   ctx: AppContext,
@@ -92,28 +123,53 @@ async function listExistingAwards(
   const found: ExistingAward[] = []
   const seenCursors = new Set<string>()
   let cursor: string | undefined
+  let limit = LIST_PAGE_SIZE
+  let listed = 0
+  let retained = 0
   for (let page = 0; ; page++) {
     if (page >= membershipBadgeLimits.adoptMaxPages) {
-      throw new AdoptionLimitError(`more than ${page} pages of award records`)
+      throw new AdoptionLimitError(`more than ${page} listRecords requests`)
     }
     if (Date.now() >= deadline) throw new AdoptionLimitError('listing award records took too long')
-    const res = await pdsCall(
-      ctx,
-      groupDid,
-      (agent, opts) =>
-        agent.com.atproto.repo.listRecords(
-          { repo: groupDid, collection: BADGE_AWARD_COLLECTION, limit: LIST_PAGE_SIZE, cursor },
-          opts,
-        ),
-      deadline,
-    )
+    let res
+    try {
+      res = await pdsCall(
+        ctx,
+        groupDid,
+        (agent, opts) =>
+          agent.com.atproto.repo.listRecords(
+            { repo: groupDid, collection: BADGE_AWARD_COLLECTION, limit, cursor },
+            opts,
+          ),
+        deadline,
+      )
+    } catch (err) {
+      if (!isResponseTooLarge(err)) throw err
+      if (limit === 1)
+        throw new AdoptionLimitError('a single award record exceeds the response cap')
+      limit = Math.max(1, Math.floor(limit / 2))
+      continue
+    }
     const records: unknown = res.data.records
-    if (!Array.isArray(records) || records.length > LIST_PAGE_SIZE) {
+    if (!Array.isArray(records) || records.length > limit) {
       throw new AdoptionLimitError('a listRecords page was larger than requested')
+    }
+    listed += records.length
+    if (listed > membershipBadgeLimits.adoptMaxListed) {
+      throw new AdoptionLimitError(
+        `more than ${membershipBadgeLimits.adoptMaxListed} award records in the repo`,
+      )
     }
     for (const record of records) {
       const award = existingAward(record, groupDid)
-      if (award) found.push(award)
+      if (!award) continue
+      retained += retainedBytes(award)
+      if (retained > membershipBadgeLimits.adoptMaxRetainedBytes) {
+        throw new AdoptionLimitError(
+          `membership award records exceed ${membershipBadgeLimits.adoptMaxRetainedBytes} bytes`,
+        )
+      }
+      found.push(award)
     }
     const next: unknown = res.data.cursor
     if (records.length === 0 || next === undefined || next === null || next === '') return found
@@ -125,11 +181,7 @@ async function listExistingAwards(
   }
 }
 
-function roleFromNote(note: unknown): string {
-  return note === 'admin' || note === 'owner' ? note : 'member'
-}
-
-/** Groups whose takeover hit a bound, and when it may be tried again. */
+/** Groups whose takeover failed, and when it may be tried again. */
 export const adoptionBackoff = new Map<string, { until: number; delayMs: number }>()
 
 /**
@@ -148,10 +200,12 @@ export const adoptionBackoff = new Map<string, { until: number; delayMs: number 
  * - A record a member wrote (it has an authorship row: written through the repo
  *   endpoints before they refused membership awards) is a forgery, not the
  *   service's: it is deleted, never taken over or rewritten.
+ * - Every record of a DID whose history was erased before the takeover ran
+ *   (it has erased rows) is deleted too: the erase covered it.
  *
- * Returns false when the takeover could not run now: the repo could not be read
- * (retried by the next flush), or listing it broke a bound (logged, and not
- * retried before a back-off of `adoptBackoffMs`, doubling).
+ * Returns false when the takeover could not run now: the repo could not be
+ * read, or listing it broke a bound. Either way it is logged and not tried
+ * again before a back-off of `adoptBackoffMs`, doubling to `adoptBackoffMaxMs`.
  */
 export async function adoptExistingAwardsLocked(
   ctx: AppContext,
@@ -171,18 +225,23 @@ export async function adoptExistingAwardsLocked(
       Math.min(Date.now() + membershipBadgeLimits.adoptBudgetMs, deadline ?? Infinity),
     )
   } catch (err) {
+    const delayMs = backoff
+      ? Math.min(backoff.delayMs * 2, membershipBadgeLimits.adoptBackoffMaxMs)
+      : membershipBadgeLimits.adoptBackoffMs
+    adoptionBackoff.set(groupDid, { until: Date.now() + delayMs, delayMs })
     if (err instanceof AdoptionLimitError) {
-      const delayMs = backoff
-        ? Math.min(backoff.delayMs * 2, membershipBadgeLimits.adoptBackoffMaxMs)
-        : membershipBadgeLimits.adoptBackoffMs
-      adoptionBackoff.set(groupDid, { until: Date.now() + delayMs, delayMs })
       ctx.logger.warn(
-        { groupDid, reason: err.message, retryInMs: delayMs },
+        {
+          groupDid,
+          reason: err.message,
+          retryInMs: delayMs,
+          hint: 'if this group really has that many award records, mark its takeover done: see "Membership badge takeover" in docs/deployment.md',
+        },
         "membership badge: gave up reading the group's existing award records; awards left pending",
       )
     } else {
       ctx.logger.warn(
-        { err, groupDid },
+        { err, groupDid, retryInMs: delayMs },
         'membership badge: could not read existing award records; awards left pending',
       )
     }
@@ -210,6 +269,9 @@ export async function adoptExistingAwardsLocked(
 
   const tracked = raw.prepare(`SELECT 1 FROM membership_awards WHERE rkey = ?`)
   const memberRole = raw.prepare(`SELECT role FROM group_members WHERE member_did = ?`)
+  const erasedDids = raw.prepare(
+    `SELECT DISTINCT member_did FROM membership_awards WHERE erased = 1`,
+  )
   const openAward = raw.prepare(
     `SELECT rkey, synced_revision FROM membership_awards
       WHERE member_did = ? AND valid_until IS NULL`,
@@ -221,15 +283,20 @@ export async function adoptExistingAwardsLocked(
   )
   let removedForgeries = 0
   raw.transaction(() => {
+    const erased = new Set(
+      (erasedDids.all() as Array<{ member_did: string }>).map((row) => row.member_did),
+    )
     for (const r of records) {
       if (tracked.get(r.rkey)) continue
       const did = r.subject
       const validFrom = r.validFrom ?? now
       const createdAt = r.createdAt ?? now
-      if (planted.has(membershipAwardUri(groupDid, r.rkey))) {
-        // A forgery: tracked only so the flush deletes it.
-        insert.run(r.rkey, did, 'member', validFrom, r.validUntil ?? now, createdAt, r.cid, 0, 1)
-        removedForgeries++
+      const forged = planted.has(membershipAwardUri(groupDid, r.rkey))
+      if (forged || erased.has(did)) {
+        // Tracked only so the flush deletes it: a forgery, or history an
+        // eraseHistory asked for before the takeover could run.
+        insert.run(r.rkey, did, r.role, validFrom, r.validUntil ?? now, createdAt, r.cid, 0, 1)
+        if (forged) removedForgeries++
         continue
       }
       if (r.validUntil !== undefined) {
@@ -239,7 +306,7 @@ export async function adoptExistingAwardsLocked(
         insert.run(
           r.rkey,
           did,
-          roleFromNote(r.note),
+          r.role,
           validFrom,
           validUntil,
           createdAt,
@@ -259,7 +326,7 @@ export async function adoptExistingAwardsLocked(
       if (member && !open) {
         insert.run(r.rkey, did, member.role, validFrom, null, createdAt, r.cid, 0, 0)
       } else {
-        insert.run(r.rkey, did, roleFromNote(r.note), validFrom, now, createdAt, r.cid, 0, 0)
+        insert.run(r.rkey, did, r.role, validFrom, now, createdAt, r.cid, 0, 0)
       }
     }
     raw

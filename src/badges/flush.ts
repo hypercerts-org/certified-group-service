@@ -8,8 +8,14 @@ import {
   buildAwardRecord,
   type AwardRow,
 } from './records.js'
-import { getMembershipVisibility } from './settings.js'
-import { pdsCall, stopsFlush, isInvalidSwap, getRecordOrNull } from './pds.js'
+import { getMembershipVisibility, readSettings } from './settings.js'
+import {
+  membershipBadgeLimits,
+  pdsCall,
+  stopsFlush,
+  isInvalidSwap,
+  getRecordOrNull,
+} from './pds.js'
 import { PENDING_ROW, isPending, countPending } from './awards.js'
 import { ensureDefinitionLocked } from './definition.js'
 import { adoptExistingAwardsLocked } from './takeover.js'
@@ -52,6 +58,41 @@ export function runOnQueue<T>(groupDid: string, fn: () => Promise<T>): Promise<T
   inflight.add(settled)
   void settled.then(() => inflight.delete(settled))
   return result
+}
+
+/**
+ * Run `fn` on the group's queue unless the queue is still busy at `deadline`:
+ * a job that has not started by then is cancelled and `{ ran: false }`
+ * returned. One that has started is waited for (it must bound itself, e.g. by
+ * passing `deadline` on to {@link flushLocked}); if it throws, so does this.
+ */
+export async function runOnQueueBefore<T>(
+  groupDid: string,
+  deadline: number,
+  fn: () => Promise<T>,
+): Promise<{ ran: true; value: T } | { ran: false }> {
+  let started = false
+  let cancelled = false
+  const job = runOnQueue(groupDid, async () => {
+    if (cancelled) return undefined
+    started = true
+    return fn()
+  })
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timedOut = new Promise<'timeout'>((resolve) => {
+    timer = setTimeout(() => resolve('timeout'), Math.max(0, deadline - Date.now()))
+  })
+  const settled = job.then(
+    () => 'settled' as const,
+    () => 'settled' as const,
+  )
+  const first = await Promise.race([settled, timedOut])
+  clearTimeout(timer)
+  if (first === 'timeout' && !started) {
+    cancelled = true
+    return { ran: false }
+  }
+  return { ran: true, value: (await job) as T }
 }
 
 /** Run `fn` on the group's queue without waiting for it. Never throws. */
@@ -97,10 +138,17 @@ export function scheduleMembershipFlush(ctx: AppContext, groupDid: string): void
  * first error that says the PDS is unavailable ({@link stopsFlush}), leaving the
  * rest pending; any other failed write is logged and the flush moves on.
  *
+ * It starts no new write once `flushBudgetMs` has passed since any takeover
+ * finished, or after `deadline` (which
+ * also cuts every PDS call to the time left). Stopped for time with rows still
+ * pending, it schedules a fresh flush at the back of the queue to carry on, so
+ * other work queued for the group meanwhile gets its turn.
+ *
  * Under visibility `none` an award that was never published stays unpublished;
  * already-published awards keep being updated, ended and erased. With
  * `publishedOnly` — and for a group being destroyed — never-published awards
- * are skipped whatever the visibility.
+ * are skipped whatever the visibility, and a group whose existing records have
+ * not been taken over yet is left alone: it has published nothing.
  *
  * Every write swaps on the CID the service last wrote (none, for an award never
  * published), so a write the service gave up on cannot land later over a newer
@@ -119,9 +167,14 @@ export async function flushLocked(
   const { deadline } = opts
 
   let written = 0
+  if (publishedOnly && (await readSettings(groupDb))?.membership_awards_adopted !== 1) {
+    return { written, pending: await countPending(groupDb) }
+  }
   if (!(await adoptExistingAwardsLocked(ctx, groupDid, groupDb, deadline))) {
     return { written, pending: await countPending(groupDb) }
   }
+  // Counted from here, so a flush that follows a slow takeover still writes.
+  const yieldAt = Date.now() + membershipBadgeLimits.flushBudgetMs
 
   const visibility = await getMembershipVisibility(groupDb)
   const rkeys = await groupDb
@@ -133,8 +186,12 @@ export async function flushLocked(
     .execute()
 
   let definition: StrongRef | undefined
+  let outOfTime = false
   for (const { rkey } of rkeys) {
-    if (deadline !== undefined && Date.now() >= deadline) break
+    if (Date.now() >= yieldAt || (deadline !== undefined && Date.now() >= deadline)) {
+      outOfTime = true
+      break
+    }
 
     const row: AwardRow | undefined = await groupDb
       .selectFrom('membership_awards')
@@ -235,7 +292,15 @@ export async function flushLocked(
     }
   }
 
-  return { written, pending: await countPending(groupDb) }
+  const pending = await countPending(groupDb)
+  if (outOfTime && pending > 0) {
+    ctx.logger.info(
+      { groupDid, written, pending },
+      'membership badge: flush paused at its time limit; continuing in a new job',
+    )
+    scheduleMembershipFlush(ctx, groupDid)
+  }
+  return { written, pending }
 }
 
 /**
