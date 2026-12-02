@@ -281,12 +281,12 @@ A single-row table holding the current pending ownership proposal. Expiry is laz
 
 A single-row table (`id` is always 1) of group-level settings. A group without a row has the defaults.
 
-| Column                            | Description                                                                                 |
-| --------------------------------- | ------------------------------------------------------------------------------------------- |
-| `membership_visibility`           | `public` (default), `memberChoice` or `none`                                                |
-| `membership_badge_definition_cid` | CID of the group's membership badge definition once written or adopted; null until then     |
-| `membership_awards_adopted`       | 1 once the award records already in the repo (from an earlier registration) were taken over |
-| `updated_at`                      | Last change                                                                                 |
+| Column                            | Description                                                                                                                                                                                                       |
+| --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `membership_visibility`           | `public` (default), `memberChoice` or `none`                                                                                                                                                                      |
+| `membership_badge_definition_cid` | CID of the group's membership badge definition once written or adopted; null until then                                                                                                                           |
+| `membership_awards_adopted`       | 1 once the award records already in the repo (from an earlier registration) were taken over, or when there can be none (a registered group, one that predates badges); no row or 0: the takeover still has to run |
+| `updated_at`                      | Last change                                                                                                                                                                                                       |
 
 #### `membership_awards`
 
@@ -386,17 +386,21 @@ request. The flush re-reads each row immediately before writing it, so a row
 changed or erased since the flush started is written as it is now; and a write
 that succeeds while the row changed underneath records the revision it wrote,
 not the current one, so the newer change is still flushed. A flush starts no
-new write once `flushBudgetMs` (60 s) has passed; if rows are left it schedules
-a fresh flush at the back of the queue, so other work queued for the group in
-the meantime (a destroy, the boot retry) gets its turn.
+new write once `flushBudgetMs` (60 s) has passed and it has written at least
+one row; a job at the back of the queue carries on with the rows it had not
+reached (never from the first row again, so the chain ends), and other work
+queued for the group in the meantime gets its turn. While a destroy runs, every
+other flush stops before its next write (see Destroy).
 
 **Failures leave rows pending; they never fail the request.** Errors are logged
 (`membership badge: ...`), never thrown. Each PDS call is aborted after
 `membershipBadgeLimits.callTimeoutMs` (10 s). A flush stops at the first error
 that says the PDS is unavailable — a timeout, a transport error, a 5xx, 429 or
 401 — and leaves the rest pending; any other 4xx is about that one record, so it
-is logged and the flush moves on. Pending rows are picked up by the group's next
-flush: the next membership change, `settings.set`, or the retry the service
+is logged, the row marked, and the flush moves on. A flush that starts from the
+top tries marked rows after every other pending row, oldest failure first, so
+rows that keep failing cannot hold the rest up. Pending rows are picked up by
+the group's next flush: the next membership change, `settings.set`, or the retry the service
 runs once at startup (`retryPendingMembershipAwards`, one group at a time, only
 groups with pending rows, in the background after `listen`). Each group gets
 `bootRetryGroupBudgetMs` from when the pass reaches it, waiting for its queue
@@ -440,9 +444,10 @@ group by handle, else DID, reduced to bounded plain text (`plainTextName`). It
 never reads the group's profile: members can write that.
 
 **Re-import.** An account destroyed and imported again still holds its old
-awards. Before the group's first award write, the flush lists the repo's
-`app.certified.badge.award` records that cite exactly the group's definition URI
-and takes them over (`adoptExistingAwardsLocked`): an open award of a current
+awards. So before the first award write of a group that came in through
+`group.import`, the flush lists the repo's `app.certified.badge.award` records
+at `at://<group DID>/app.certified.badge.award/<key>` that cite exactly the
+group's definition URI, and takes them over (`adoptExistingAwardsLocked`): an open award of a current
 member becomes that member's row (replacing an unpublished row opened at
 registration), other open awards are ended, ended ones are tracked as they are.
 A record with a `group_record_authors` row was written by a member through the
@@ -452,30 +457,47 @@ is every record of a DID that already has erased rows: an `eraseHistory` made
 before the takeover could run covers the records it then finds.
 `membership_awards_adopted` makes this a one-time step. Until the listing has
 succeeded no award is written, so the owner cannot end up with two open awards.
+Only imports need it: `group.register` creates a new account, and a group that
+existed before membership badges never had an award written for it, so
+`initMembershipBadges` marks a registered group adopted and migration 006 marks
+every group that already had members. A missing row means not adopted, so
+anything unmarked runs the takeover, which is always safe. Awards members
+planted before the reserved-record refusals existed are therefore deleted
+automatically only in imported groups; elsewhere an admin can delete them.
 
 The group's PDS may be hostile (`group.import` accepts any https PDS), so the
 listing is bounded. Pages are filtered as they arrive, and of each membership
-award only short validated strings are kept — the note is reduced to the role
-it names — so a record costs a few hundred bytes whatever the PDS sends. The
+award only short validated ASCII strings are kept, each copied out of the
+response (a substring would keep the whole response alive) — the note is
+reduced to the role it names. `retainedBytes` counts what that costs, about
+400 bytes for a typical record, whatever the PDS sends. The
 bounds: `adoptMaxPages` requests, `adoptMaxListed` records listed (any award,
 endorsements included), `adoptMaxRetainedBytes` of kept data, `adoptBudgetMs`,
 a page no larger than requested and a cursor that never repeats. A page refused
 for exceeding `MAX_PDS_RESPONSE_BYTES` (4 MiB, which `PdsAgentPool` applies to
 every response from a group's PDS via `sizeLimitedFetch`) is requested again
-with half the `limit`, down to 1. Breaking a bound fails the takeover
-(`AdoptionLimitError`), and so does any failed request: rows stay pending and
-the group is not listed again for `adoptBackoffMs`, doubling to
-`adoptBackoffMaxMs`. A group that legitimately has more award records than the
-bounds can be marked adopted by an operator; see
+with half the `limit`, down to 1. A failed takeover leaves the rows pending and
+backs off (`adoptionBackoff`): after a failed request (timeout, 5xx, unreadable
+answer) for `adoptRetryMs`, jittered, up to `adoptRetryAttempts` times in a
+row; after a broken bound (`AdoptionLimitError`) or more failures, for
+`adoptBackoffMs`, doubling to `adoptBackoffMaxMs`, and starting afresh once
+that long has passed since the last back-off ended. When a back-off ends an
+unref'd timer schedules a flush, so the takeover is retried without waiting for
+a membership change. An imported group that legitimately has more award
+records than the bounds can be marked adopted by an operator; see
 [Membership badge takeover](deployment.md#membership-badge-takeover).
 
-**Destroy.** `endMembershipAwardsForDestroy` first marks the group retiring
-(no new flush or sync is scheduled, and a queued flush publishes nothing new),
-then queues a job that ends every published open row and flushes them. The
-`destroyBudgetMs` deadline starts at the call: if the queue has not reached the
-job by then it is cancelled, and every PDS call in it is cut to the time left.
-A group whose takeover has not run is left alone: it has published nothing, and
-running the takeover now would rewrite the old records it adopts. It returns a
+**Destroy.** `endMembershipAwardsForDestroy` first marks the group retiring:
+no new flush or sync is scheduled, a queued sync or registration job does
+nothing, and any other flush — queued or running — stops before its next write
+and does not carry on, so it neither holds the destroy up nor publishes a new
+award. Then it queues a job that ends every published open row and flushes
+them (`publishedOnly`). The `destroyBudgetMs` deadline starts at the call: the
+queue is usually free once the write in flight finishes, but if it has not
+reached the job by then the job is cancelled, and every PDS call in it is cut
+to the time left. A group whose takeover has not run is left alone, without
+waiting for the queue: it has published nothing, and running the takeover now
+would rewrite the old records it adopts. It returns a
 teardown: `commit()` after the global transaction retires the group (queued
 badge work is dropped), `abort()` if the transaction failed. `abort()` reopens
 each row it ended, in batches of 500, with the member's current role — unless
