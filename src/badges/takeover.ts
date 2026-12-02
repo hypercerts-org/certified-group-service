@@ -48,8 +48,15 @@ function isCid(value: unknown): value is string {
   }
 }
 
-function roleFromNote(note: unknown): string {
-  return note === 'admin' || note === 'owner' ? note : 'member'
+/**
+ * The role a note names, as one of three string literals: never the note's own
+ * string from the response, so every kept role is a shared constant and costs
+ * nothing of its own.
+ */
+function roleFromNote(note: unknown): 'admin' | 'owner' | 'member' {
+  if (note === 'admin') return 'admin'
+  if (note === 'owner') return 'owner'
+  return 'member'
 }
 
 /**
@@ -106,9 +113,9 @@ const stringBytes = (s: string | null | undefined) => (s ? 24 + s.length : 0)
 
 /**
  * Heap cost of one kept record, an upper bound: the object and its slot in the
- * list, plus each string it holds. The role is one of three shared constants.
- * (Measured on Node 22: about 400 bytes for a typical record, against 448
- * here.)
+ * list, plus each string it holds. The role is a literal ({@link roleFromNote}),
+ * not counted. (Measured on Node 22: about 400 bytes for a typical record,
+ * against 448 here.)
  */
 function retainedBytes(a: ExistingAward): number {
   return (
@@ -132,10 +139,11 @@ function isResponseTooLarge(err: unknown): boolean {
 /**
  * Every membership award in the group's repo, listed page by page and filtered
  * as it goes. Bounded: at most `adoptMaxPages` requests, `adoptMaxListed`
- * records listed, `adoptMaxRetainedBytes` of kept data, a page no larger than
- * requested, a cursor that never repeats, and `deadline` overall — breaking any
- * of them throws {@link AdoptionLimitError}. A page refused as too large (the
- * pool's response cap) is asked for again with half the records, down to one.
+ * records listed, `adoptMaxRetainedBytes` of kept data (the records, and the
+ * cursors kept to spot a repeat), a page no larger than requested, a cursor
+ * that never repeats, and `deadline` overall — breaking any of them throws
+ * {@link AdoptionLimitError}. A page refused as too large (the pool's response
+ * cap) is asked for again with half the records, down to one.
  */
 async function listExistingAwards(
   ctx: AppContext,
@@ -148,6 +156,14 @@ async function listExistingAwards(
   let limit = LIST_PAGE_SIZE
   let listed = 0
   let retained = 0
+  const keep = (bytes: number) => {
+    retained += bytes
+    if (retained > membershipBadgeLimits.adoptMaxRetainedBytes) {
+      throw new AdoptionLimitError(
+        `membership award records exceed ${membershipBadgeLimits.adoptMaxRetainedBytes} bytes`,
+      )
+    }
+  }
   for (let page = 0; ; page++) {
     if (page >= membershipBadgeLimits.adoptMaxPages) {
       throw new AdoptionLimitError(`more than ${page} listRecords requests`)
@@ -185,12 +201,7 @@ async function listExistingAwards(
     for (const record of records) {
       const award = existingAward(record, groupDid)
       if (!award) continue
-      retained += retainedBytes(award)
-      if (retained > membershipBadgeLimits.adoptMaxRetainedBytes) {
-        throw new AdoptionLimitError(
-          `membership award records exceed ${membershipBadgeLimits.adoptMaxRetainedBytes} bytes`,
-        )
-      }
+      keep(retainedBytes(award))
       found.push(award)
     }
     const next: unknown = res.data.cursor
@@ -198,6 +209,8 @@ async function listExistingAwards(
     if (typeof next !== 'string' || next.length > 512 || seenCursors.has(next)) {
       throw new AdoptionLimitError('listRecords returned a repeated or invalid cursor')
     }
+    // The string and its slot in the set.
+    keep(32 + stringBytes(next))
     seenCursors.add(next)
     cursor = next
   }
@@ -263,16 +276,25 @@ function backOff(groupDid: string, limitBroken: boolean): number {
  * request `adoptRetryMs` (jittered) for up to `adoptRetryAttempts` failures in
  * a row; after a broken bound, or more failures, `adoptBackoffMs` doubling to
  * `adoptBackoffMaxMs`.
+ *
+ * Also false, with nothing written, logged or backed off, when `abandoned()`
+ * holds once the listing returns: the group is being, or has been, destroyed
+ * meanwhile. Everything after the listing is synchronous, so that check holds
+ * until the takeover is written.
  */
 export async function adoptExistingAwardsLocked(
   ctx: AppContext,
   groupDid: string,
   groupDb: Kysely<GroupDatabase>,
   deadline: number | undefined,
+  abandoned: () => boolean,
 ): Promise<boolean> {
   if (awardsAdopted(await readSettings(groupDb))) return true
   const backoff = adoptionBackoff.get(groupDid)
   if (backoff && Date.now() < backoff.until) return false
+  // Taken now, with the database still open: asked for after a destroy, the
+  // pool would create a fresh, empty file at the deleted path.
+  const raw = ctx.groupDbs.getRaw(groupDid)
 
   let listed: ExistingAward[]
   try {
@@ -282,6 +304,7 @@ export async function adoptExistingAwardsLocked(
       Math.min(Date.now() + membershipBadgeLimits.adoptBudgetMs, deadline ?? Infinity),
     )
   } catch (err) {
+    if (abandoned()) return false
     const delayMs = backOff(groupDid, err instanceof AdoptionLimitError)
     if (err instanceof AdoptionLimitError) {
       ctx.logger.warn(
@@ -301,27 +324,17 @@ export async function adoptExistingAwardsLocked(
     }
     return false
   }
+  if (abandoned()) return false
   adoptionBackoff.delete(groupDid)
-
-  // Member-written records, looked up in batches.
-  const planted = new Set<string>()
-  for (let i = 0; i < listed.length; i += 500) {
-    const uris = listed.slice(i, i + 500).map((r) => membershipAwardUri(groupDid, r.rkey))
-    const rows = await groupDb
-      .selectFrom('group_record_authors')
-      .select('record_uri')
-      .where('record_uri', 'in', uris)
-      .execute()
-    for (const row of rows) planted.add(row.record_uri)
-  }
 
   // Newest first: of several open records for one member, the newest is kept.
   const records = listed.sort((a, b) => (b.createdAt ?? '').localeCompare(a.createdAt ?? ''))
   const inRepo = new Set(records.map((r) => r.rkey))
   const now = new Date().toISOString()
-  const raw = ctx.groupDbs.getRaw(groupDid)
 
   const tracked = raw.prepare(`SELECT 1 FROM membership_awards WHERE rkey = ?`)
+  // A member wrote it through the repo endpoints.
+  const planted = raw.prepare(`SELECT 1 FROM group_record_authors WHERE record_uri = ?`)
   const memberRole = raw.prepare(`SELECT role FROM group_members WHERE member_did = ?`)
   const erasedDids = raw.prepare(
     `SELECT DISTINCT member_did FROM membership_awards WHERE erased = 1`,
@@ -345,7 +358,7 @@ export async function adoptExistingAwardsLocked(
       const did = r.subject
       const validFrom = r.validFrom ?? now
       const createdAt = r.createdAt ?? now
-      const forged = planted.has(membershipAwardUri(groupDid, r.rkey))
+      const forged = planted.get(membershipAwardUri(groupDid, r.rkey)) !== undefined
       if (forged || erased.has(did)) {
         // Tracked only so the flush deletes it: a forgery, or history an
         // eraseHistory asked for before the takeover could run.

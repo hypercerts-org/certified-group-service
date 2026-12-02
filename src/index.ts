@@ -15,7 +15,7 @@ import { registerXrpcMethods } from './api/index.js'
 import { createFallbackErrorHandler } from './api/error-handler.js'
 import { createHealthHandler } from './health.js'
 import { runGlobalMigrations } from './db/migrate.js'
-import { retryPendingMembershipAwards } from './badges/membership.js'
+import { cancelMembershipBadgeTimers, retryPendingMembershipAwards } from './badges/membership.js'
 import { openSqliteDb } from './db/sqlite.js'
 import { GroupDbPool } from './db/group-db-pool.js'
 import { MemberIndex, backfillMemberIndex } from './db/member-index.js'
@@ -173,6 +173,7 @@ async function main() {
   const shutdown = async () => {
     logger.info('Shutting down...')
     clearInterval(nonceCleanupInterval)
+    cancelMembershipBadgeTimers()
     // Stop accepting new connections and destroy lingering keep-alive sockets concurrently
     const closeServer = new Promise<void>((resolve, reject) =>
       server.close((err) => (err ? reject(err) : resolve())),

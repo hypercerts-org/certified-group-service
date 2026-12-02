@@ -49,6 +49,25 @@ const failedRows = new Map<string, Map<string, number>>()
 const retryTimers = new Map<string, ReturnType<typeof setTimeout>>()
 
 /**
+ * Per group, a token for its latest flush from the top: replaced by the next
+ * one, dropped when a destroy commits. A continuation carries the token of the
+ * flush it continues and stops once that is no longer the latest — the newer
+ * flush's list holds every row still pending — so a group has one live chain
+ * however many flushes paused. A flush (or takeover listing) still running when
+ * its group's destroy commits finds its token gone too, even if the same DID
+ * has been imported again meanwhile, and writes nothing more.
+ */
+const latestFlush = new Map<string, object>()
+
+/** Where a flush that paused at its time limit carries on. */
+interface Continuation {
+  /** The rows it had not reached, in order. */
+  rkeys: readonly string[]
+  /** The token of the flush from the top it continues. */
+  flush: object
+}
+
+/**
  * Groups a group.destroy is tearing down: no new flush is scheduled, and any
  * flush but the destroy's own stops before its next write. Cleared when the
  * destroy commits (the group is then retired) or fails.
@@ -109,16 +128,18 @@ export async function runOnQueueBefore<T>(
 }
 
 /**
- * Forget the in-memory badge state of a destroyed group: failed-row marks and
- * a pending takeover retry.
+ * Forget the in-memory badge state of a destroyed group: failed-row marks, a
+ * pending takeover retry, and its latest flush, so work still running or
+ * queued for it stops.
  */
 export function forgetGroupFlushState(groupDid: string): void {
   failedRows.delete(groupDid)
   clearTimeout(retryTimers.get(groupDid))
   retryTimers.delete(groupDid)
+  latestFlush.delete(groupDid)
 }
 
-/** Cancel every pending takeover retry timer. For tests and shutdown. */
+/** Cancel every pending takeover retry timer. Called at shutdown, and by tests. */
 export function cancelMembershipBadgeTimers(): void {
   for (const timer of retryTimers.values()) clearTimeout(timer)
   retryTimers.clear()
@@ -216,16 +237,21 @@ export function scheduleMembershipFlush(ctx: AppContext, groupDid: string): void
  * flushes try it after the others, and the flush moves on.
  *
  * It starts no new write once `flushBudgetMs` has passed since any takeover
- * finished (having written at least one row), or after `deadline` (which also
- * cuts every PDS call to the time left). Stopped for time, it queues a job at
- * the back of the queue that carries on with the rows it had not reached
+ * finished (having attempted at least one write), or after `deadline` (which
+ * also cuts every PDS call to the time left). Stopped for time, it queues a job
+ * at the back of the queue that carries on with the rows it had not reached
  * (`resume`) — never back to the first row, so the chain ends — and other work
- * queued for the group meanwhile gets its turn.
+ * queued for the group meanwhile gets its turn. A continuation whose flush has
+ * been overtaken by a newer one from the top stops at once (see
+ * {@link latestFlush}).
  *
  * While the group is being destroyed only the destroy's own flush
- * (`publishedOnly`) runs: any other stops before its next write and does not
- * carry on, so it never holds the destroy up or publishes a new award. If the
- * destroy fails, `abort()` schedules a fresh flush.
+ * (`publishedOnly`) runs: any other checks before every PDS write — the
+ * definition's, each award's, the re-put after a swap mismatch — and stops
+ * without carrying on, so it never holds the destroy up or publishes a new
+ * award. If the destroy fails, `abort()` schedules a fresh flush. A flush
+ * still running when the destroy commits stops too, and touches the group's
+ * database no more.
  *
  * Under visibility `none` an award that was never published stays unpublished;
  * already-published awards keep being updated, ended and erased. With
@@ -241,13 +267,22 @@ export function scheduleMembershipFlush(ctx: AppContext, groupDid: string): void
 export async function flushLocked(
   ctx: AppContext,
   groupDid: string,
-  opts: { publishedOnly?: boolean; deadline?: number; resume?: readonly string[] } = {},
+  opts: { publishedOnly?: boolean; deadline?: number; resume?: Continuation } = {},
 ): Promise<FlushResult> {
   if (retiredGroups.has(groupDid)) return { written: 0, pending: 0 }
-  const publishedOnly = opts.publishedOnly === true
-  // A destroy has started: leave the group to its own flush.
-  const preempted = () => retiringGroups.has(groupDid) && !publishedOnly
   const groupDb = ctx.groupDbs.get(groupDid)
+  let token = opts.resume?.flush
+  if (token === undefined) latestFlush.set(groupDid, (token = {}))
+  else if (latestFlush.get(groupDid) !== token) {
+    // Overtaken by a newer flush from the top, which covers these rows.
+    return { written: 0, pending: await countPending(groupDb) }
+  }
+  const publishedOnly = opts.publishedOnly === true
+  // The group's destroy committed while this ran (it may even have been
+  // imported again since): touch nothing of it.
+  const gone = () => retiredGroups.has(groupDid) || latestFlush.get(groupDid) !== token
+  // A destroy has started: leave the group to its own flush.
+  const preempted = () => gone() || (retiringGroups.has(groupDid) && !publishedOnly)
   if ((await countPending(groupDb)) === 0) return { written: 0, pending: 0 }
   const { deadline } = opts
 
@@ -255,15 +290,17 @@ export async function flushLocked(
   if (preempted() || (publishedOnly && !awardsAdopted(await readSettings(groupDb)))) {
     return { written, pending: await countPending(groupDb) }
   }
-  if (!(await adoptExistingAwardsLocked(ctx, groupDid, groupDb, deadline))) {
-    retryTakeoverLater(ctx, groupDid)
+  if (!(await adoptExistingAwardsLocked(ctx, groupDid, groupDb, deadline, preempted))) {
+    if (gone()) return { written, pending: 0 }
+    // A destroy that fails schedules a fresh flush; one that commits ends it.
+    if (!preempted()) retryTakeoverLater(ctx, groupDid)
     return { written, pending: await countPending(groupDb) }
   }
   // Counted from here, so a flush that follows a slow takeover still writes.
   const yieldAt = Date.now() + membershipBadgeLimits.flushBudgetMs
 
   const visibility = await getMembershipVisibility(groupDb)
-  const rkeys = opts.resume ?? (await pendingInFlushOrder(groupDb, groupDid))
+  const rkeys = opts.resume?.rkeys ?? (await pendingInFlushOrder(groupDb, groupDid))
 
   let definition: StrongRef | undefined
   let attempted = 0
@@ -307,6 +344,8 @@ export async function flushLocked(
         )
         break
       }
+      // The definition write can take a while: check again before the award's.
+      if (preempted()) break
     }
 
     attempted++
@@ -357,6 +396,7 @@ export async function flushLocked(
             rkey,
             deadline,
           )
+          if (preempted()) break
           res = await put(current?.cid ?? null)
         }
         // Record the revision we wrote, not "in sync": if the row changed while
@@ -370,6 +410,7 @@ export async function flushLocked(
       written++
       failedRows.get(groupDid)?.delete(rkey)
     } catch (err) {
+      if (gone()) break
       ctx.logger.warn(
         { err, groupDid, rkey, memberDid: row.member_did },
         'membership badge: award write failed; left pending for retry',
@@ -381,14 +422,15 @@ export async function flushLocked(
     }
   }
 
+  if (gone()) return { written, pending: 0 }
   const pending = await countPending(groupDb)
   if (stoppedAt !== undefined && !retiringGroups.has(groupDid)) {
-    const rest = rkeys.slice(stoppedAt)
+    const resume = { rkeys: rkeys.slice(stoppedAt), flush: token }
     ctx.logger.info(
-      { groupDid, written, pending, left: rest.length },
+      { groupDid, written, pending, left: resume.rkeys.length },
       'membership badge: flush paused at its time limit; continuing in a new job',
     )
-    inBackground(ctx, groupDid, 'flush', () => flushLocked(ctx, groupDid, { resume: rest }))
+    inBackground(ctx, groupDid, 'flush', () => flushLocked(ctx, groupDid, { resume }))
   }
   return { written, pending }
 }

@@ -2,7 +2,11 @@
  * group.destroy's badge teardown, driven directly: what it ends, and what a
  * failed destroy puts back when membership changed while it ran.
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type { Kysely } from 'kysely'
 import { createTestContext, seedMember } from './helpers/mock-server.js'
 import { FakePds } from './helpers/fake-pds.js'
@@ -21,6 +25,8 @@ import {
   updateMembershipAwards,
 } from '../src/badges/membership.js'
 import { flushLocked, runOnQueue } from '../src/badges/flush.js'
+import { finalizeGroup } from '../src/api/group/finalize.js'
+import { GroupDbPool } from '../src/db/group-db-pool.js'
 import type { AppContext } from '../src/context.js'
 import type { GlobalDatabase, GroupDatabase } from '../src/db/schema.js'
 
@@ -29,6 +35,8 @@ const ALICE = 'did:plc:alice'
 const DID_TYPE = 'app.certified.defs#did'
 const defaults = { ...membershipBadgeLimits }
 let seq = 0
+
+type Teardown = Awaited<ReturnType<typeof endMembershipAwardsForDestroy>>
 
 describe('membership badge teardown', () => {
   let ctx: AppContext
@@ -149,6 +157,56 @@ describe('membership badge teardown', () => {
     teardown.commit()
     await membershipBadgeWorkIdle()
     expect(awardsOf('did:plc:carol')).toEqual([])
+    expect(awards().filter((a) => !a.value.validUntil)).toEqual([])
+  })
+
+  it('a flush writing the definition when the destroy begins writes no award after it', async () => {
+    // No definition yet: the flush writes it before the first award.
+    let destroying: Promise<Teardown> | undefined
+    pds.beforeWrite = async (_op, input) => {
+      if (input.collection !== BADGE_DEFINITION_COLLECTION || destroying) return
+      destroying = endMembershipAwardsForDestroy(ctx, group)
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    }
+    await updateMembershipAwards(ctx, group, { reconcile: [OWNER, ALICE] })
+    await vi.waitFor(() => expect(destroying).toBeDefined())
+    const teardown = await destroying!
+    teardown.commit()
+    await membershipBadgeWorkIdle()
+    expect(pds.writes().map((w) => w.collection)).toEqual([BADGE_DEFINITION_COLLECTION])
+  })
+
+  it('a flush re-reading a record after a swap mismatch when the destroy begins does not write it again', async () => {
+    await syncMembershipAwards(ctx, group)
+    await membershipBadgeWorkIdle()
+    const [alice] = awardsOf(ALICE)
+    // A write the service gave up on landed after all: another CID.
+    pds.put(BADGE_AWARD_COLLECTION, alice.rkey, { ...alice.value, note: 'stale' }, group)
+    let destroying: Promise<Teardown> | undefined
+    pds.failWhen = (op, input) => {
+      if (op === 'getRecord' && input.collection === BADGE_AWARD_COLLECTION && !destroying) {
+        destroying = endMembershipAwardsForDestroy(ctx, group)
+      }
+      return false
+    }
+    const endsWritten: unknown[] = []
+    pds.beforeWrite = (_op, input) => {
+      if (destroying) endsWritten.push(input.record?.validUntil)
+    }
+    // ALICE becomes an admin: her award is rewritten, and the swap fails.
+    await groupDb
+      .updateTable('group_members')
+      .set({ role: 'admin' })
+      .where('member_did', '=', ALICE)
+      .execute()
+    await updateMembershipAwards(ctx, group, { reconcile: [ALICE] })
+    await vi.waitFor(() => expect(destroying).toBeDefined())
+    const teardown = await destroying!
+    teardown.commit()
+    await membershipBadgeWorkIdle()
+    // Only the destroy wrote once it had begun, and only ends.
+    expect(endsWritten.length).toBeGreaterThan(0)
+    expect(endsWritten.every((validUntil) => typeof validUntil === 'string')).toBe(true)
     expect(awards().filter((a) => !a.value.validUntil)).toEqual([])
   })
 
@@ -274,5 +332,152 @@ describe('membership badge teardown', () => {
       expect(awards()).toHaveLength(1202)
       expect(awards().filter((a) => a.value.validUntil)).toHaveLength(0)
     })
+  })
+})
+
+/**
+ * An imported group's takeover listing still in flight when the group's
+ * destroy commits, with the real per-group database pool on disk.
+ */
+describe('membership badge teardown during a takeover listing', () => {
+  const GROUP = 'did:plc:racegroup'
+  let dir: string
+  let pool: GroupDbPool
+  let pds: FakePds
+  let ctx: AppContext
+  let globalDb: Kysely<GlobalDatabase>
+  let logged: string[]
+  let listCalls: number
+  let listing: { closed: Promise<void>; open: () => void }
+
+  const file = () =>
+    join(dir, 'groups', createHash('sha256').update(GROUP).digest('hex') + '.sqlite')
+
+  const doImport = () =>
+    finalizeGroup(ctx, {
+      groupDid: GROUP,
+      pdsUrl: 'https://pds.example',
+      appPassword: 'x',
+      ownerDid: OWNER,
+      recoveryKeyMaterial: null,
+      action: 'group.import',
+      handle: 'race.example',
+    })
+
+  /** group.destroy's order: end the awards, drop the group, commit, delete the file. */
+  const destroy = async () => {
+    const badges = await endMembershipAwardsForDestroy(ctx, GROUP)
+    await globalDb.deleteFrom('member_index').where('group_did', '=', GROUP).execute()
+    await globalDb.deleteFrom('groups').where('did', '=', GROUP).execute()
+    badges.commit()
+    await pool.destroyGroup(GROUP)
+  }
+
+  /** The first listing waits for `listing.open()`, then returns `first()`; later ones are empty. */
+  const holdFirstListing = (first: () => { records: unknown[] }) => {
+    pds.listRecordsOverride = async () => {
+      if (++listCalls > 1) return { records: [] }
+      await listing.closed
+      return first()
+    }
+  }
+
+  const awardPuts = () =>
+    pds.writes('putRecord').filter((w) => w.collection === BADGE_AWARD_COLLECTION)
+
+  beforeEach(async () => {
+    dir = mkdtempSync(join(tmpdir(), 'cgs-teardown-'))
+    pool = new GroupDbPool(join(dir, 'groups'))
+    pds = new FakePds()
+    const tc = await createTestContext({ pdsAgents: pds.pool(), groupDbs: pool })
+    await tc.groupDb.destroy()
+    globalDb = tc.globalDb
+    logged = []
+    const log = (_obj: unknown, msg: string) => logged.push(msg)
+    ctx = {
+      ...tc.ctx,
+      logger: { ...tc.ctx.logger, error: log, warn: log } as unknown as AppContext['logger'],
+    }
+    listCalls = 0
+    let open!: () => void
+    const closed = new Promise<void>((resolve) => (open = resolve))
+    listing = { closed, open }
+  })
+
+  afterEach(async () => {
+    listing.open()
+    await membershipBadgeWorkIdle()
+    await pool.destroyAll()
+    await globalDb.destroy()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  it.each([
+    ['empty', () => ({ records: [] })],
+    [
+      'holding an award',
+      () => ({
+        records: [
+          {
+            uri: `at://${GROUP}/${BADGE_AWARD_COLLECTION}/3kaaaaaaaaa2a`,
+            cid: 'bafyreigdmqpykrgxyaxtlafqpqhzrb7qy2rh75nldvfd4tucqmqqme5yje',
+            value: {
+              $type: BADGE_AWARD_COLLECTION,
+              badge: { uri: membershipBadgeDefinitionUri(GROUP), cid: 'x' },
+              subject: { $type: DID_TYPE, did: OWNER },
+              validFrom: '2025-01-01T00:00:00.000Z',
+              createdAt: '2025-01-01T00:00:00.000Z',
+            },
+          },
+        ],
+      }),
+    ],
+  ])('a listing (%s) that returns after the destroy writes nothing', async (_, first) => {
+    holdFirstListing(first)
+    await doImport()
+    await vi.waitFor(() => expect(listCalls).toBe(1))
+    await destroy()
+    listing.open()
+    await membershipBadgeWorkIdle()
+    // The deleted file is not created again, and nothing failed on the way.
+    expect(existsSync(file())).toBe(false)
+    expect(logged).toEqual([])
+    expect(awardPuts()).toEqual([])
+  })
+
+  it('a stale listing cannot mark the takeover of the same DID imported again done', async () => {
+    holdFirstListing(() => ({ records: [] }))
+    await doImport()
+    await vi.waitFor(() => expect(listCalls).toBe(1))
+    await destroy()
+    await doImport()
+    listing.open()
+    await membershipBadgeWorkIdle()
+    // The new group ran its own listing, then published the owner's award.
+    expect(listCalls).toBe(2)
+    expect(logged).toEqual([])
+    expect(awardPuts()).toHaveLength(1)
+    const db = pool.get(GROUP)
+    expect(
+      await db.selectFrom('group_settings').select('membership_awards_adopted').execute(),
+    ).toEqual([{ membership_awards_adopted: 1 }])
+  })
+
+  it('a stale listing that fails arms no back-off for the same DID imported again', async () => {
+    pds.listRecordsOverride = async () => {
+      if (++listCalls > 1) return { records: [] }
+      await listing.closed
+      throw Object.assign(new Error('upstream 502'), { status: 502 })
+    }
+    await doImport()
+    await vi.waitFor(() => expect(listCalls).toBe(1))
+    await destroy()
+    listing.open()
+    await membershipBadgeWorkIdle()
+    expect(logged).toEqual([])
+    await doImport()
+    await membershipBadgeWorkIdle()
+    expect(listCalls).toBe(2)
+    expect(awardPuts()).toHaveLength(1)
   })
 })

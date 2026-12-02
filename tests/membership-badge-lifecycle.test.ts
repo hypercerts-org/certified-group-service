@@ -33,6 +33,7 @@ import {
   updateMembershipAwards,
 } from '../src/badges/membership.js'
 import { runOnQueue } from '../src/badges/flush.js'
+import { PerGroupQueue } from '../src/per-group-queue.js'
 import type { AppContext } from '../src/context.js'
 import type { GlobalDatabase, GroupDatabase } from '../src/db/schema.js'
 
@@ -377,6 +378,42 @@ describe('membership badge lifecycle', () => {
     const late = (await rows()).find((r) => r.member_did === 'did:plc:late')!.rkey
     expect(order[0]).toBe(late)
     expect(awardOf('did:plc:late')).toHaveLength(1)
+  })
+
+  it('keeps one flush going however many flushes pause during a long drain', async () => {
+    membershipBadgeLimits.flushBudgetMs = 15
+    const many = Array.from({ length: 100 }, (_, i) => `did:plc:chain${i}`)
+    for (const did of many) await seedMember(groupDb, did, 'member', OWNER)
+    pds.beforeWrite = () => new Promise((resolve) => setTimeout(resolve, 4))
+    // The most badge jobs queued or running at once.
+    let queued = 0
+    let most = 0
+    const run = Object.getOwnPropertyDescriptor(PerGroupQueue.prototype, 'run')!
+      .value as PerGroupQueue['run']
+    const spy = vi.spyOn(PerGroupQueue.prototype, 'run').mockImplementation(function (
+      this: PerGroupQueue,
+      groupDid,
+      fn,
+    ) {
+      most = Math.max(most, ++queued)
+      return run.call(this, groupDid, fn).finally(() => queued--)
+    })
+    try {
+      await updateMembershipAwards(ctx, GROUP, { reconcile: many })
+      // A change every 20 ms while it drains: each schedules a flush from the
+      // top, which pauses in turn. Each pause queues one job to carry on; only
+      // the latest flush's carries on, the others stop at once.
+      for (const did of many.slice(0, 25)) {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+        await updateMembershipAwards(ctx, GROUP, { reconcile: [did] })
+      }
+      await membershipBadgeWorkIdle()
+    } finally {
+      spy.mockRestore()
+    }
+    expect(awards()).toHaveLength(many.length)
+    expect(awardPuts()).toHaveLength(many.length)
+    expect(most).toBeLessThanOrEqual(4)
   })
 
   it('skips a row that is gone by the time the flush reaches it', async () => {

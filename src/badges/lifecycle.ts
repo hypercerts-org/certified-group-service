@@ -166,7 +166,7 @@ export async function initMembershipBadges(
   }
   inBackground(ctx, groupDid, 'registration', async () => {
     // Destroyed before this ran: nothing to publish (abort() resumes).
-    if (retiringGroups.has(groupDid)) return
+    if (retiringGroups.has(groupDid) || retiredGroups.has(groupDid)) return
     const groupDb = ctx.groupDbs.get(groupDid)
     try {
       await ensureDefinitionLocked(ctx, groupDid, groupDb, { handle })

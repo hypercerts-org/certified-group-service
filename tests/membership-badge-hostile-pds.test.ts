@@ -407,6 +407,20 @@ describe('membership badges against a misbehaving PDS', () => {
     })
   })
 
+  it('counts the cursors it keeps against the same byte budget', async () => {
+    membershipBadgeLimits.adoptMaxRetainedBytes = 2000
+    // No membership award at all, only fresh 512-character cursors.
+    let page = 0
+    pds.listRecordsOverride = async (input) => ({
+      records: [junk(input.repo, `3k${page}`)],
+      cursor: String(++page).padStart(512, 'c'),
+    })
+    await importGroup(group)
+    expect(listCalls()).toBe(4)
+    const [gaveUp] = warnings.filter((w) => /gave up reading/.test(w.msg))
+    expect(gaveUp.obj).toMatchObject({ reason: 'membership award records exceed 2000 bytes' })
+  })
+
   it('an operator can mark the takeover done, and the next flush writes without listing', async () => {
     pds.listRecordsOverride = async (input) => ({
       records: [junk(input.repo, 'a', 10)],
