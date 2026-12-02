@@ -4,12 +4,14 @@
  * never runs into the next test's context.
  */
 import { beforeEach, afterEach } from 'vitest'
-import { membershipBadgeWorkIdle } from '../src/badges/membership.js'
+import { cancelMembershipBadgeTimers, membershipBadgeWorkIdle } from '../src/badges/membership.js'
 
 beforeEach(async () => {
   await membershipBadgeWorkIdle()
 })
 
 afterEach(async () => {
+  // A takeover retry timer would fire into the next test's context.
+  cancelMembershipBadgeTimers()
   await membershipBadgeWorkIdle()
 })

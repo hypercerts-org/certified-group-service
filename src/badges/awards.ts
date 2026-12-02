@@ -24,6 +24,20 @@ export async function countPending(groupDb: Kysely<GroupDatabase>): Promise<numb
 }
 
 /**
+ * Pending rows that change something already public: a published award not yet
+ * rewritten, or a record to delete. What a destroy's flush has to write; rows
+ * never published are not, since it publishes nothing new.
+ */
+export async function countPendingPublished(groupDb: Kysely<GroupDatabase>): Promise<number> {
+  const row = await groupDb
+    .selectFrom('membership_awards')
+    .select((eb) => eb.fn.countAll<number>().as('n'))
+    .where(sql<boolean>`(erased = 1 OR synced_revision < revision)`)
+    .executeTakeFirstOrThrow()
+  return Number(row.n)
+}
+
+/**
  * Make one DID's award rows match its current membership. DB-only.
  *
  * - Member with an open award: refresh the role (bumps the revision if changed).

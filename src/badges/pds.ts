@@ -34,7 +34,18 @@ export const membershipBadgeLimits = {
   adoptMaxRetainedBytes: 4 * 1024 * 1024,
   /** Upper bound on taking over a repo's existing awards. */
   adoptBudgetMs: 60_000,
-  /** Wait before retrying a takeover that failed for any reason (doubles, capped). */
+  /**
+   * Wait before retrying a takeover whose listing request failed (a timeout,
+   * 5xx, unreadable answer): jittered between half and one and a half times
+   * this, for up to `adoptRetryAttempts` failures in a row.
+   */
+  adoptRetryMs: 10_000,
+  adoptRetryAttempts: 5,
+  /**
+   * Wait before retrying a takeover that broke a bound, or kept failing: doubles
+   * on each further failure, capped, and starts afresh after a quiet spell of
+   * `adoptBackoffMaxMs`.
+   */
   adoptBackoffMs: 60_000,
   adoptBackoffMaxMs: 3_600_000,
   /** A sync re-reads the definition at most this often per group. */

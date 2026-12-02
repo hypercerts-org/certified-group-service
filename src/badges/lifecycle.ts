@@ -1,9 +1,14 @@
 /** Entry points: membership changes, sync, registration, destroy and the boot retry. See membership.ts. */
 import { sql } from 'kysely'
 import type { AppContext } from '../context.js'
-import { getMembershipVisibility, readSettings } from './settings.js'
+import {
+  getMembershipVisibility,
+  readSettings,
+  setAwardsAdopted,
+  awardsAdopted,
+} from './settings.js'
 import { membershipBadgeLimits } from './pds.js'
-import { countPending, reconcileMember, eraseMember } from './awards.js'
+import { countPending, countPendingPublished, reconcileMember, eraseMember } from './awards.js'
 import { ensureDefinitionLocked } from './definition.js'
 import { adoptionBackoff } from './takeover.js'
 import {
@@ -13,6 +18,7 @@ import {
   inBackground,
   scheduleMembershipFlush,
   flushLocked,
+  forgetGroupFlushState,
 } from './flush.js'
 
 /** Rows per statement when a list of keys goes into `IN (...)`. */
@@ -107,7 +113,8 @@ export async function syncMembershipAwards(ctx: AppContext, groupDid: string): P
     syncScheduled.add(groupDid)
     inBackground(ctx, groupDid, 'sync', async () => {
       syncScheduled.delete(groupDid)
-      if (retiredGroups.has(groupDid)) return
+      // A destroy has started: no PDS work but its own (abort() resumes).
+      if (retiredGroups.has(groupDid) || retiringGroups.has(groupDid)) return
       const verifiedAt = definitionVerifiedAt.get(groupDid) ?? -Infinity
       const due = Date.now() - verifiedAt >= membershipBadgeLimits.definitionVerifyIntervalMs
       if (due && (await readSettings(groupDb))?.membership_badge_definition_cid) {
@@ -130,19 +137,24 @@ export async function syncMembershipAwards(ctx: AppContext, groupDid: string): P
 
 /**
  * Seed a newly registered or imported group: open the owner's award locally,
- * then in the background write (or adopt) the definition and flush — which
- * first takes over any award records an earlier registration of the account
- * left in its repo. Never throws.
+ * then in the background write (or adopt) the definition and flush. An
+ * imported account may hold award records an earlier registration left in its
+ * repo, so its first flush takes them over; a registered one is brand new and
+ * has none, so it skips that. Never throws.
  */
 export async function initMembershipBadges(
   ctx: AppContext,
   groupDid: string,
   ownerDid: string,
   handle: string,
+  how: 'register' | 'import',
 ): Promise<void> {
   retiredGroups.delete(groupDid)
   try {
     const groupDb = ctx.groupDbs.get(groupDid)
+    // Explicit for an import too: a per-group file left by an interrupted
+    // destroy is reused, with whatever it said.
+    await setAwardsAdopted(groupDb, how === 'register')
     await reconcileMember(
       groupDb,
       ownerDid,
@@ -153,6 +165,8 @@ export async function initMembershipBadges(
     ctx.logger.error({ err, groupDid }, 'membership badge: failed to open the owner award')
   }
   inBackground(ctx, groupDid, 'registration', async () => {
+    // Destroyed before this ran: nothing to publish (abort() resumes).
+    if (retiringGroups.has(groupDid)) return
     const groupDb = ctx.groupDbs.get(groupDid)
     try {
       await ensureDefinitionLocked(ctx, groupDid, groupDb, { handle })
@@ -201,6 +215,11 @@ export async function endMembershipAwardsForDestroy(
   let endedAt = ''
 
   try {
+    // Nothing is published before the takeover, so there is nothing to end —
+    // and no reason to wait for a queue that may be busy with the takeover.
+    if (!awardsAdopted(await readSettings(ctx.groupDbs.get(groupDid)))) {
+      return teardown(ctx, groupDid, ended, endedAt)
+    }
     const outcome = await runOnQueueBefore(groupDid, deadline, async () => {
       const groupDb = ctx.groupDbs.get(groupDid)
       endedAt = new Date().toISOString()
@@ -228,7 +247,8 @@ export async function endMembershipAwardsForDestroy(
           ended.set(r.rkey, { memberDid: r.member_did, addedAt: addedAt.get(r.member_did) ?? '' })
         }
       }
-      const { pending } = await flushLocked(ctx, groupDid, { publishedOnly: true, deadline })
+      await flushLocked(ctx, groupDid, { publishedOnly: true, deadline })
+      const pending = await countPendingPublished(groupDb)
       if (pending > 0) {
         ctx.logger.warn(
           { groupDid, pending },
@@ -246,12 +266,22 @@ export async function endMembershipAwardsForDestroy(
     ctx.logger.warn({ err, groupDid }, 'membership badge: could not end awards before destroy')
   }
 
+  return teardown(ctx, groupDid, ended, endedAt)
+}
+
+function teardown(
+  ctx: AppContext,
+  groupDid: string,
+  ended: Map<string, { memberDid: string; addedAt: string }>,
+  endedAt: string,
+): MembershipBadgeTeardown {
   return {
     commit() {
       retiringGroups.delete(groupDid)
       retiredGroups.add(groupDid)
       adoptionBackoff.delete(groupDid)
       definitionVerifiedAt.delete(groupDid)
+      forgetGroupFlushState(groupDid)
     },
     abort() {
       retiringGroups.delete(groupDid)

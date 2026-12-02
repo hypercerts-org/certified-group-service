@@ -1,5 +1,5 @@
 /** Taking over award records an earlier registration of the account left in its repo. See membership.ts. */
-import { AtUri, isValidAtUri, isValidDatetime, isValidDid, isValidRecordKey } from '@atproto/syntax'
+import { isValidDatetime, isValidDid, isValidRecordKey } from '@atproto/syntax'
 import type { Kysely } from 'kysely'
 import { CID } from 'multiformats/cid'
 import type { AppContext } from '../context.js'
@@ -9,7 +9,7 @@ import {
   membershipBadgeDefinitionUri,
   membershipAwardUri,
 } from './records.js'
-import { readSettings } from './settings.js'
+import { readSettings, awardsAdopted } from './settings.js'
 import { membershipBadgeLimits, pdsCall } from './pds.js'
 import { ResponseTooLargeError } from '../pds/limited-fetch.js'
 
@@ -53,50 +53,72 @@ function roleFromNote(note: unknown): string {
 }
 
 /**
+ * A copy of `s` that shares no memory with the response it was read from. A
+ * substring (or a string from a parsed response) can keep its whole parent
+ * alive; only the copy is kept.
+ */
+function own(s: string): string {
+  return Buffer.from(s, 'utf8').toString('utf8')
+}
+
+function ownOrUndefined(s: string | undefined): string | undefined {
+  return s === undefined ? undefined : own(s)
+}
+
+/**
  * The fields a takeover needs from one listed record, or null when the record is
- * not a membership award of this group: it must sit in this repo's award
- * collection under a valid key, cite exactly the group's definition URI, and
- * name a valid DID as subject. Only short, validated strings are kept — the
- * note is reduced to a role — so each kept record is a few hundred bytes at
- * most, whatever the PDS sends.
+ * not a membership award of this group: its URI must be exactly
+ * `at://<group DID>/app.certified.badge.award/<valid key>`, it must cite exactly
+ * the group's definition URI, and name a valid DID as subject. Only short,
+ * validated strings are kept, each copied out of the response — the note is
+ * reduced to a role — so a kept record costs what {@link retainedBytes} says,
+ * whatever the PDS sends.
  */
 function existingAward(record: unknown, groupDid: string): ExistingAward | null {
   const r = record as { uri?: unknown; cid?: unknown; value?: unknown } | null
-  if (!r || typeof r.uri !== 'string' || !isValidAtUri(r.uri) || !isCid(r.cid)) return null
+  if (!r || typeof r.uri !== 'string' || !isCid(r.cid)) return null
+  const prefix = membershipAwardUri(groupDid, '')
+  if (!r.uri.startsWith(prefix)) return null
+  const rkey = r.uri.slice(prefix.length)
+  if (!isValidRecordKey(rkey)) return null
   const value = r.value as Record<string, unknown> | null
   if (!value || typeof value !== 'object') return null
   if ((value.badge as { uri?: unknown } | null)?.uri !== membershipBadgeDefinitionUri(groupDid)) {
     return null
   }
-  const at = new AtUri(r.uri)
-  if (at.host !== groupDid || at.collection !== BADGE_AWARD_COLLECTION) return null
-  if (!isValidRecordKey(at.rkey)) return null
   const subject = (value.subject as { did?: unknown } | null)?.did
   if (typeof subject !== 'string' || subject.length > 2048 || !isValidDid(subject)) return null
+  const validUntil =
+    value.validUntil === undefined ? undefined : (datetimeOrUndefined(value.validUntil) ?? null)
   return {
-    rkey: at.rkey,
-    cid: r.cid,
-    subject,
+    rkey: own(rkey),
+    cid: own(r.cid),
+    subject: own(subject),
     role: roleFromNote(value.note),
-    validFrom: datetimeOrUndefined(value.validFrom),
-    validUntil:
-      value.validUntil === undefined ? undefined : (datetimeOrUndefined(value.validUntil) ?? null),
-    createdAt: datetimeOrUndefined(value.createdAt),
+    validFrom: ownOrUndefined(datetimeOrUndefined(value.validFrom)),
+    validUntil: validUntil === null ? null : ownOrUndefined(validUntil),
+    createdAt: ownOrUndefined(datetimeOrUndefined(value.createdAt)),
   }
 }
 
-/** Rough heap cost of one kept record: its strings plus object overhead. */
+/** Heap cost of one string a kept record holds: header plus one byte a character (all are ASCII). */
+const stringBytes = (s: string | null | undefined) => (s ? 24 + s.length : 0)
+
+/**
+ * Heap cost of one kept record, an upper bound: the object and its slot in the
+ * list, plus each string it holds. The role is one of three shared constants.
+ * (Measured on Node 22: about 400 bytes for a typical record, against 448
+ * here.)
+ */
 function retainedBytes(a: ExistingAward): number {
   return (
     128 +
-    2 *
-      (a.rkey.length +
-        a.cid.length +
-        a.subject.length +
-        a.role.length +
-        (a.validFrom?.length ?? 0) +
-        (a.validUntil?.length ?? 0) +
-        (a.createdAt?.length ?? 0))
+    stringBytes(a.rkey) +
+    stringBytes(a.cid) +
+    stringBytes(a.subject) +
+    stringBytes(a.validFrom) +
+    stringBytes(a.validUntil) +
+    stringBytes(a.createdAt)
   )
 }
 
@@ -181,8 +203,37 @@ async function listExistingAwards(
   }
 }
 
-/** Groups whose takeover failed, and when it may be tried again. */
-export const adoptionBackoff = new Map<string, { until: number; delayMs: number }>()
+/**
+ * Groups whose takeover failed, and when it may be tried again. `failures`
+ * counts failed requests in a row (retried soon, a few times); `longDelayMs` is
+ * the last long back-off (doubled on the next one).
+ */
+export const adoptionBackoff = new Map<
+  string,
+  { until: number; failures: number; longDelayMs: number }
+>()
+
+/** The back-off after a failed takeover, recorded in {@link adoptionBackoff}. */
+function backOff(groupDid: string, limitBroken: boolean): number {
+  const now = Date.now()
+  const last = adoptionBackoff.get(groupDid)
+  // A long quiet spell since the last back-off ended starts afresh.
+  const prev = last && now - last.until < membershipBadgeLimits.adoptBackoffMaxMs ? last : undefined
+  const failures = limitBroken ? 0 : (prev?.failures ?? 0) + 1
+  let delayMs: number
+  let longDelayMs = prev?.longDelayMs ?? 0
+  if (failures > 0 && failures <= membershipBadgeLimits.adoptRetryAttempts) {
+    // A failed request: most likely a blip, so try again soon, with jitter.
+    delayMs = Math.round(membershipBadgeLimits.adoptRetryMs * (0.5 + Math.random()))
+  } else {
+    longDelayMs = longDelayMs
+      ? Math.min(longDelayMs * 2, membershipBadgeLimits.adoptBackoffMaxMs)
+      : membershipBadgeLimits.adoptBackoffMs
+    delayMs = longDelayMs
+  }
+  adoptionBackoff.set(groupDid, { until: now + delayMs, failures, longDelayMs })
+  return delayMs
+}
 
 /**
  * Take over award records already in the group's repo that cite its membership
@@ -203,9 +254,15 @@ export const adoptionBackoff = new Map<string, { until: number; delayMs: number 
  * - Every record of a DID whose history was erased before the takeover ran
  *   (it has erased rows) is deleted too: the erase covered it.
  *
- * Returns false when the takeover could not run now: the repo could not be
- * read, or listing it broke a bound. Either way it is logged and not tried
- * again before a back-off of `adoptBackoffMs`, doubling to `adoptBackoffMaxMs`.
+ * Only a group that entered the service by `group.import` runs this: one
+ * that existed before membership badges, or was created by `group.register`,
+ * starts adopted (see migration 006 and `initMembershipBadges`).
+ *
+ * Returns false when the takeover could not run now, logged, with a back-off
+ * in {@link adoptionBackoff} (the caller arranges the retry): after a failed
+ * request `adoptRetryMs` (jittered) for up to `adoptRetryAttempts` failures in
+ * a row; after a broken bound, or more failures, `adoptBackoffMs` doubling to
+ * `adoptBackoffMaxMs`.
  */
 export async function adoptExistingAwardsLocked(
   ctx: AppContext,
@@ -213,7 +270,7 @@ export async function adoptExistingAwardsLocked(
   groupDb: Kysely<GroupDatabase>,
   deadline: number | undefined,
 ): Promise<boolean> {
-  if ((await readSettings(groupDb))?.membership_awards_adopted === 1) return true
+  if (awardsAdopted(await readSettings(groupDb))) return true
   const backoff = adoptionBackoff.get(groupDid)
   if (backoff && Date.now() < backoff.until) return false
 
@@ -225,10 +282,7 @@ export async function adoptExistingAwardsLocked(
       Math.min(Date.now() + membershipBadgeLimits.adoptBudgetMs, deadline ?? Infinity),
     )
   } catch (err) {
-    const delayMs = backoff
-      ? Math.min(backoff.delayMs * 2, membershipBadgeLimits.adoptBackoffMaxMs)
-      : membershipBadgeLimits.adoptBackoffMs
-    adoptionBackoff.set(groupDid, { until: Date.now() + delayMs, delayMs })
+    const delayMs = backOff(groupDid, err instanceof AdoptionLimitError)
     if (err instanceof AdoptionLimitError) {
       ctx.logger.warn(
         {

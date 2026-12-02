@@ -246,6 +246,34 @@ describe('migrations', () => {
     await db.destroy()
   })
 
+  it('migration 006 marks a group that already has members as needing no takeover', async () => {
+    const { db } = await createTestGroupDb()
+    const migrator = new Migrator({
+      db,
+      provider: new FileMigrationProvider({
+        fs,
+        path: { join },
+        migrationFolder: join(
+          dirname(fileURLToPath(import.meta.url)),
+          '../src/db/migrations/group',
+        ),
+      }),
+    })
+    // An empty group (one being registered or imported) gets no row...
+    expect(await db.selectFrom('group_settings').selectAll().execute()).toEqual([])
+    // ...one that existed before membership badges does.
+    expect((await migrator.migrateTo('005_pending_ownership_transfer')).error).toBeUndefined()
+    await db
+      .insertInto('group_members')
+      .values({ member_did: 'did:plc:owner', role: 'owner', added_by: 'did:plc:owner' })
+      .execute()
+    expect((await migrator.migrateToLatest()).error).toBeUndefined()
+    expect(
+      await db.selectFrom('group_settings').select('membership_awards_adopted').execute(),
+    ).toEqual([{ membership_awards_adopted: 1 }])
+    await db.destroy()
+  })
+
   it('migrations are idempotent', async () => {
     const { db } = await createTestGlobalDb()
     await runGlobalMigrations(db)

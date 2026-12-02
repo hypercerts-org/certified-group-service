@@ -4,7 +4,7 @@
  * records an earlier registration left in the repo, group.destroy, and the
  * boot-time retry.
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import request from 'supertest'
 import { sql, type Kysely } from 'kysely'
 import { createTestContext, createTestApp, mockAuth, seedMember } from './helpers/mock-server.js'
@@ -341,6 +341,44 @@ describe('membership badge lifecycle', () => {
     expect((await rows()).every((r) => r.synced_revision === r.revision)).toBe(true)
   })
 
+  it('carries on after the last row it reached, so rows that keep failing cannot loop or starve the rest', async () => {
+    membershipBadgeLimits.flushBudgetMs = 100
+    const bad = Array.from({ length: 20 }, (_, i) => `did:plc:bad${String(i).padStart(2, '0')}`)
+    for (const did of [...bad, 'did:plc:good']) await seedMember(groupDb, did, 'member', OWNER)
+    const subjectOf = (input: { record?: Record<string, unknown> }) =>
+      (input.record?.subject as { did?: string } | undefined)?.did ?? ''
+    // Every write takes 10 ms; the bad rows' then fail with a 400 of their own.
+    pds.beforeWrite = async (_op, input) => {
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      if (subjectOf(input).startsWith('did:plc:bad')) {
+        throw Object.assign(new Error('invalid record'), { status: 400, error: 'InvalidRecord' })
+      }
+    }
+    // One trigger, rows opened in this order: every bad row before the good one.
+    await updateMembershipAwards(ctx, GROUP, { reconcile: [...bad, 'did:plc:good'] })
+    await membershipBadgeWorkIdle()
+
+    const rkeyOf = new Map((await rows()).map((r) => [r.member_did, r.rkey]))
+    const putsFor = (did: string) =>
+      pds.calls.filter((c) => c.op === 'putRecord' && c.rkey === rkeyOf.get(did)).length
+    expect(awardOf('did:plc:good')).toHaveLength(1)
+    // One pass: each bad row tried once, however many times the flush paused.
+    for (const did of bad) expect(putsFor(did)).toBe(1)
+
+    // A fresh trigger tries the rows that failed last, after any other.
+    await seedMember(groupDb, 'did:plc:late', 'member', OWNER)
+    const before = pds.calls.length
+    await updateMembershipAwards(ctx, GROUP, { reconcile: ['did:plc:late'] })
+    await membershipBadgeWorkIdle()
+    const order = pds.calls
+      .slice(before)
+      .filter((c) => c.op === 'putRecord' && c.collection === BADGE_AWARD_COLLECTION)
+      .map((c) => c.rkey)
+    const late = (await rows()).find((r) => r.member_did === 'did:plc:late')!.rkey
+    expect(order[0]).toBe(late)
+    expect(awardOf('did:plc:late')).toHaveLength(1)
+  })
+
   it('skips a row that is gone by the time the flush reaches it', async () => {
     await seedMember(groupDb, ALICE, 'member', OWNER)
     await seedMember(groupDb, BOB, 'member', OWNER)
@@ -515,6 +553,22 @@ describe('membership badge lifecycle', () => {
       )
     })
 
+    it('a registered group is a new account: nothing to take over, so its repo is never listed', async () => {
+      seedAward('3kaaaaaaaaa2a', FOUNDER, { note: 'owner' })
+      await finalizeGroup(ctx, {
+        groupDid: NEW_GROUP,
+        pdsUrl: 'https://pds.example.com',
+        appPassword: 'app-pass',
+        ownerDid: FOUNDER,
+        recoveryKeyMaterial: null,
+        action: 'group.register',
+        handle: 'reimported.pds.example.com',
+      })
+      await membershipBadgeWorkIdle()
+      expect(pds.calls.filter((c) => c.op === 'listRecords')).toEqual([])
+      expect(awardPuts()).toHaveLength(1)
+    })
+
     it("adopts the owner's open award instead of opening a duplicate, and ends stale ones", async () => {
       seedAward('3kaaaaaaaaa2a', FOUNDER, { note: 'owner', createdAt: '2025-03-01T00:00:00.000Z' })
       seedAward('3kaaaaaaaaa2b', FOUNDER, { note: 'owner', createdAt: '2025-01-01T00:00:00.000Z' })
@@ -568,7 +622,7 @@ describe('membership badge lifecycle', () => {
     })
 
     it('applies an eraseHistory made before the takeover to the records it then finds', async () => {
-      membershipBadgeLimits.adoptBackoffMs = 0
+      membershipBadgeLimits.adoptRetryMs = 0
       seedAward('3kaaaaaaaaa3a', GONE, { validUntil: '2025-06-01T00:00:00.000Z' })
       seedAward('3kaaaaaaaaa3b', GONE)
       seedAward('3kaaaaaaaaa3c', FORMER, { validUntil: '2025-06-01T00:00:00.000Z' })
@@ -648,26 +702,32 @@ describe('membership badge lifecycle', () => {
       expect(warnings.some((w) => /awards that members wrote/.test(w.msg))).toBe(true)
     })
 
-    it('writes no award while the repo cannot be read, backs off, then catches up', async () => {
-      membershipBadgeLimits.adoptBackoffMs = 40
+    it('writes no award while the repo cannot be read, then retries by itself and catches up', async () => {
+      membershipBadgeLimits.adoptRetryMs = 100
       seedAward('3kaaaaaaaaa2a', FOUNDER, { note: 'owner' })
       pds.failing.add('listRecords')
       await finalize()
       expect(awardPuts()).toHaveLength(0)
       const [failed] = warnings.filter((w) => /could not read existing award records/.test(w.msg))
-      expect(failed.obj).toMatchObject({ groupDid: NEW_GROUP, retryInMs: 40 })
+      expect(failed.obj).toMatchObject({ groupDid: NEW_GROUP })
+      const { retryInMs } = failed.obj as { retryInMs: number }
+      // Jittered: half to one and a half times adoptRetryMs.
+      expect(retryInMs).toBeGreaterThanOrEqual(50)
+      expect(retryInMs).toBeLessThanOrEqual(150)
 
-      // Not listed again during the back-off, even once the PDS is back.
+      // Not listed again during the back-off, even once the PDS is back...
       pds.failing.delete('listRecords')
       const lists = () => pds.calls.filter((c) => c.op === 'listRecords').length
       const listedSoFar = lists()
       expect(await flushMembershipAwards(ctx, NEW_GROUP)).toEqual({ written: 0, pending: 1 })
       expect(lists()).toBe(listedSoFar)
-      await new Promise((resolve) => setTimeout(resolve, 50))
 
-      pds.failing.delete('listRecords')
-      expect(await flushMembershipAwards(ctx, NEW_GROUP)).toEqual({ written: 1, pending: 0 })
-      expect(awardOf(FOUNDER, NEW_GROUP)).toHaveLength(1)
+      // ...and with nothing else happening, the takeover runs again once it ends.
+      await vi.waitFor(() => expect(awardPuts()).toHaveLength(1), { timeout: 2000, interval: 10 })
+      await membershipBadgeWorkIdle()
+      expect(lists()).toBeGreaterThan(listedSoFar)
+      // The seeded award was taken over, not duplicated.
+      expect(awardOf(FOUNDER, NEW_GROUP).map((a) => a.rkey)).toEqual(['3kaaaaaaaaa2a'])
     })
   })
 
@@ -845,19 +905,26 @@ describe('membership badge lifecycle', () => {
       await membershipBadgeWorkIdle()
       expect(pds.calls.length).toBe(calls)
 
-      await initMembershipBadges(ctx, doomed, OWNER, 'doomed.pds.example.com')
+      await initMembershipBadges(ctx, doomed, OWNER, 'doomed.pds.example.com', 'import')
       await membershipBadgeWorkIdle()
       expect(awardOf(CAROL, doomed)).toHaveLength(1)
     })
 
-    it('ends an award that a flush queued before the destroy publishes', async () => {
+    it('ends an award whose write was in flight when the destroy began, and publishes no more', async () => {
       await seedMember(groupDb, CAROL, 'member', OWNER)
+      const reached = gate()
       const held = gate()
+      let inFlight: string | undefined
       pds.beforeWrite = async (_op, input) => {
-        if (input.collection === BADGE_AWARD_COLLECTION) await held.closed
+        if (input.collection !== BADGE_AWARD_COLLECTION) return
+        inFlight ??= input.rkey
+        reached.open()
+        await held.closed
       }
-      // CAROL's award write is in flight when the owner destroys the group.
+      // The flush is writing BOB's award (the oldest pending) when the owner
+      // destroys the group; CAROL's comes after it.
       await updateMembershipAwards(ctx, doomed, { reconcile: [CAROL] })
+      await reached.closed
       const destroying = app(OWNER, doomed)
         .post(`/xrpc/${DESTROY}`)
         .then((r) => r)
@@ -866,8 +933,11 @@ describe('membership badge lifecycle', () => {
       held.open()
       expect((await destroying).status).toBe(200)
       await membershipBadgeWorkIdle()
-      const [carol] = awardOf(CAROL, doomed)
-      expect(carol.value.validUntil).toBeDefined()
+      const [bob] = awardOf(BOB, doomed)
+      expect(bob.rkey).toBe(inFlight)
+      expect(bob.value.validUntil).toBeDefined()
+      expect(awardOf(CAROL, doomed)).toEqual([])
+      expect(awards(doomed).filter((a) => !a.value.validUntil)).toEqual([])
     })
 
     it('publishes nothing for a member added while the destroy is ending awards', async () => {
@@ -893,7 +963,7 @@ describe('membership badge lifecycle', () => {
       expect(awards(doomed).filter((a) => !a.value.validUntil)).toHaveLength(0)
     })
 
-    it("ends the owner's award when a group is destroyed before its registration writes ran", async () => {
+    it('publishes no award for a group destroyed before its registration writes ran', async () => {
       const fresh = `did:plc:fresh${seq++}`
       const held = gate()
       pds.beforeWrite = async () => {
@@ -921,8 +991,8 @@ describe('membership badge lifecycle', () => {
       held.open()
       expect((await destroying).status).toBe(200)
       await membershipBadgeWorkIdle()
-      const [founder] = awardOf('did:plc:founder', fresh)
-      expect(founder.value.validUntil).toBeDefined()
+      // The registration's flush stood aside for the destroy.
+      expect(awardOf('did:plc:founder', fresh)).toEqual([])
     })
 
     it('a destroy that fails reopens the awards it ended, and the group carries on', async () => {
@@ -1012,11 +1082,16 @@ describe('membership badge lifecycle', () => {
 
     it('counts the wait for the badge queue against its budget', async () => {
       membershipBadgeLimits.destroyBudgetMs = 50
-      for (let i = 0; i < 20; i++) await seedMember(groupDb, `did:plc:m${i}`, 'member', OWNER)
-      pds.beforeWrite = async () => {
-        await new Promise((resolve) => setTimeout(resolve, 20))
+      await seedMember(groupDb, CAROL, 'member', OWNER)
+      const reached = gate()
+      pds.beforeWrite = async (_op, input) => {
+        if (input.collection !== BADGE_AWARD_COLLECTION) return
+        reached.open()
+        await new Promise((resolve) => setTimeout(resolve, 400))
       }
-      await syncMembershipAwards(ctx, doomed) // queues a flush of ~400 ms
+      // A write already in flight cannot be pre-empted.
+      await updateMembershipAwards(ctx, doomed, { reconcile: [CAROL] })
+      await reached.closed
       const started = Date.now()
       const res = await app(OWNER, doomed).post(`/xrpc/${DESTROY}`)
       expect(res.status).toBe(200)
@@ -1118,7 +1193,7 @@ describe('membership badge lifecycle', () => {
     it('registration survives a database failure while opening the owner award', async () => {
       const errors: Array<{ obj: unknown; msg: string }> = []
       await expect(
-        initMembershipBadges(brokenCtx(errors), GROUP, OWNER, 'group.example.com'),
+        initMembershipBadges(brokenCtx(errors), GROUP, OWNER, 'group.example.com', 'register'),
       ).resolves.toBeUndefined()
       await membershipBadgeWorkIdle()
       expect(errors.map((e) => e.msg)).toEqual([

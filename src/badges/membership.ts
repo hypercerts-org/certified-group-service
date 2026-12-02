@@ -49,6 +49,7 @@ export { membershipBadgeLimits } from './pds.js'
 export { highestAwardRole, recordRemovalInTransaction, openAwardRefs } from './awards.js'
 export {
   membershipBadgeWorkIdle,
+  cancelMembershipBadgeTimers,
   scheduleMembershipFlush,
   flushMembershipAwards,
   type FlushResult,

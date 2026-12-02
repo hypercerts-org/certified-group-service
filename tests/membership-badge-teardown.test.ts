@@ -12,18 +12,22 @@ import {
   MEMBERSHIP_BADGE_DEFINITION_RKEY,
   buildDefinitionRecord,
   endMembershipAwardsForDestroy,
+  initMembershipBadges,
   membershipBadgeDefinitionUri,
+  membershipBadgeLimits,
   membershipBadgeWorkIdle,
   setMembershipVisibility,
   syncMembershipAwards,
   updateMembershipAwards,
 } from '../src/badges/membership.js'
+import { flushLocked, runOnQueue } from '../src/badges/flush.js'
 import type { AppContext } from '../src/context.js'
 import type { GlobalDatabase, GroupDatabase } from '../src/db/schema.js'
 
 const OWNER = 'did:plc:owner1'
 const ALICE = 'did:plc:alice'
 const DID_TYPE = 'app.certified.defs#did'
+const defaults = { ...membershipBadgeLimits }
 let seq = 0
 
 describe('membership badge teardown', () => {
@@ -58,6 +62,7 @@ describe('membership badge teardown', () => {
   })
 
   afterEach(async () => {
+    Object.assign(membershipBadgeLimits, defaults)
     await membershipBadgeWorkIdle()
     await groupDb.destroy()
     await globalDb.destroy()
@@ -97,6 +102,84 @@ describe('membership badge teardown', () => {
     expect(awards().map((a) => [a.rkey, a.value.validUntil])).toEqual([
       ['3kold00000000', undefined],
     ])
+  })
+
+  it('stops a running flush instead of waiting for it, and publishes nothing new meanwhile', async () => {
+    membershipBadgeLimits.destroyBudgetMs = 300
+    const many = Array.from({ length: 30 }, (_, i) => `did:plc:m${i}`)
+    for (const did of many) await seedMember(groupDb, did, 'member', OWNER)
+    pds.beforeWrite = async (_op, input) => {
+      if (input.collection === BADGE_AWARD_COLLECTION) {
+        await new Promise((resolve) => setTimeout(resolve, 30))
+      }
+    }
+    // A flush of about 900 ms; the destroy comes 100 ms in.
+    await updateMembershipAwards(ctx, group, { reconcile: many })
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    const publishedBefore = new Set(awards().map((a) => a.rkey))
+    const started = Date.now()
+    const teardown = await endMembershipAwardsForDestroy(ctx, group)
+    expect(Date.now() - started).toBeLessThan(250)
+    teardown.commit()
+    await membershipBadgeWorkIdle()
+
+    // Only the write already in flight landed after the destroy began, and
+    // every published award is ended.
+    expect(awards().filter((a) => !publishedBefore.has(a.rkey)).length).toBeLessThanOrEqual(1)
+    expect(awards().length).toBeGreaterThan(0)
+    expect(awards().filter((a) => !a.value.validUntil)).toEqual([])
+  })
+
+  /** Hold the group's badge queue until the returned function is called. */
+  const holdQueue = () => {
+    let release!: () => void
+    void runOnQueue(group, () => new Promise<void>((resolve) => (release = resolve)))
+    return () => release()
+  }
+
+  it('a flush that starts while the group is being destroyed writes nothing', async () => {
+    await syncMembershipAwards(ctx, group)
+    await membershipBadgeWorkIdle()
+    await seedMember(groupDb, 'did:plc:carol', 'member', OWNER)
+    const release = holdQueue()
+    await updateMembershipAwards(ctx, group, { reconcile: ['did:plc:carol'] })
+    const destroying = endMembershipAwardsForDestroy(ctx, group)
+    release()
+    const teardown = await destroying
+    teardown.commit()
+    await membershipBadgeWorkIdle()
+    expect(awardsOf('did:plc:carol')).toEqual([])
+    expect(awards().filter((a) => !a.value.validUntil)).toEqual([])
+  })
+
+  it('a registration whose writes had not started when the group was destroyed writes nothing', async () => {
+    const release = holdQueue()
+    await initMembershipBadges(ctx, group, OWNER, 'g.example.com', 'register')
+    const destroying = endMembershipAwardsForDestroy(ctx, group)
+    release()
+    const teardown = await destroying
+    teardown.abort()
+    // Aborted: the group carries on, and its flush publishes the owner's award.
+    await membershipBadgeWorkIdle()
+    expect(awardsOf(OWNER)).toHaveLength(1)
+    expect(awardsOf(OWNER)[0].value.validUntil).toBeUndefined()
+  })
+
+  it("the destroy's flush leaves a group never taken over alone, even when asked directly", async () => {
+    pds.failing.add('listRecords')
+    await updateMembershipAwards(ctx, group, { reconcile: [OWNER] })
+    await membershipBadgeWorkIdle()
+    pds.failing.delete('listRecords')
+    const before = pds.calls.length
+    expect(await flushLocked(ctx, group, { publishedOnly: true })).toEqual({
+      written: 0,
+      pending: 1,
+    })
+    expect(pds.calls.slice(before)).toEqual([])
+    // And a destroy of it that fails has nothing to reopen.
+    const teardown = await endMembershipAwardsForDestroy(ctx, group)
+    teardown.abort()
+    await membershipBadgeWorkIdle()
   })
 
   describe('a destroy that fails', () => {

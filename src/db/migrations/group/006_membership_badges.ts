@@ -13,9 +13,10 @@ export async function up(db: Kysely<unknown>): Promise<void> {
     // once it has been written or adopted. NULL until then.
     .addColumn('membership_badge_definition_cid', 'text')
     // 1 once award records already in the group's repo (from an earlier
-    // registration of the same account) have been taken over. Checked before
-    // the group's first award write, so a re-imported group never opens a
-    // second award for someone who still has an open one.
+    // registration of the same account) have been taken over, or when there
+    // can be none. Checked before the group's first award write, so a
+    // re-imported group never opens a second award for someone who still has
+    // an open one. 0, or no row, means the takeover still has to run.
     .addColumn('membership_awards_adopted', 'integer', (col) => col.notNull().defaultTo(0))
     .addColumn('updated_at', 'text', (col) => col.defaultTo(sql`(datetime('now'))`).notNull())
     .execute()
@@ -60,6 +61,13 @@ export async function up(db: Kysely<unknown>): Promise<void> {
     .on('membership_awards')
     .column('member_did')
     .execute()
+
+  // A group that already has members existed before membership badges: the
+  // service never wrote an award for it, so there is nothing to take over. A
+  // group being registered or imported runs this before its owner is seeded,
+  // gets no row, and is marked by initMembershipBadges.
+  await sql`INSERT INTO group_settings (id, membership_awards_adopted)
+            SELECT 1, 1 WHERE EXISTS (SELECT 1 FROM group_members)`.execute(db)
 }
 
 export async function down(db: Kysely<unknown>): Promise<void> {

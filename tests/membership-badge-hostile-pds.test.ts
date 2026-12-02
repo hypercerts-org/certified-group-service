@@ -4,7 +4,7 @@
  * repo must stay bounded whatever that server answers, and a group whose PDS
  * misbehaves must not hold up any other group.
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { setFlagsFromString } from 'node:v8'
 import { runInNewContext } from 'node:vm'
 import type { Kysely } from 'kysely'
@@ -23,6 +23,7 @@ import {
   membershipBadgeWorkIdle,
   retryPendingMembershipAwards,
   updateMembershipAwards,
+  cancelMembershipBadgeTimers,
 } from '../src/badges/membership.js'
 import type { AppContext } from '../src/context.js'
 import type { GlobalDatabase, GroupDatabase } from '../src/db/schema.js'
@@ -121,8 +122,8 @@ describe('membership badges against a misbehaving PDS', () => {
     expect(awardPuts()).toHaveLength(0)
   })
 
-  it('tries again once the back-off has passed, and catches up when the PDS behaves', async () => {
-    membershipBadgeLimits.adoptBackoffMs = 1
+  it('tries again by itself once the back-off has passed, doubling, and catches up', async () => {
+    membershipBadgeLimits.adoptBackoffMs = 60
     pds.listRecordsOverride = async () => ({ records: [junk(group, 'a')], cursor: 'same' })
     await importGroup(group)
     // Page 1, then the cursor repeats on page 2.
@@ -131,18 +132,54 @@ describe('membership badges against a misbehaving PDS', () => {
       warnings.some((w) => w.obj.reason === 'listRecords returned a repeated or invalid cursor'),
     ).toBe(true)
 
-    // Still misbehaving after the back-off: it doubles.
-    await new Promise((resolve) => setTimeout(resolve, 5))
-    await flushMembershipAwards(ctx, group)
-    expect(listCalls()).toBe(4)
+    // Nothing else happens; the retry after 60 ms meets the same PDS: it doubles.
+    await vi.waitFor(() => expect(listCalls()).toBe(4), { timeout: 1000, interval: 5 })
+    await membershipBadgeWorkIdle()
     expect(
       warnings.filter((w) => /gave up reading/.test(w.msg)).map((w) => w.obj.retryInMs),
-    ).toEqual([1, 2])
-    await new Promise((resolve) => setTimeout(resolve, 5))
+    ).toEqual([60, 120])
 
+    // The PDS behaves before the next retry, 120 ms on.
     pds.listRecordsOverride = undefined
-    expect(await flushMembershipAwards(ctx, group)).toEqual({ written: 1, pending: 0 })
-    expect(pds.list(BADGE_AWARD_COLLECTION, group)).toHaveLength(1)
+    await vi.waitFor(() => expect(pds.list(BADGE_AWARD_COLLECTION, group)).toHaveLength(1), {
+      timeout: 1000,
+      interval: 5,
+    })
+    expect(listCalls()).toBe(5)
+  })
+
+  it('retries a failed request soon, a few times, then backs off long; a quiet spell starts afresh', async () => {
+    membershipBadgeLimits.adoptRetryMs = 20
+    membershipBadgeLimits.adoptRetryAttempts = 2
+    membershipBadgeLimits.adoptBackoffMs = 50
+    membershipBadgeLimits.adoptBackoffMaxMs = 80
+    pds.failing.add('listRecords')
+    await importGroup(group)
+    const delays = () =>
+      warnings
+        .filter((w) => /could not read existing award records/.test(w.msg))
+        .map((w) => w.obj.retryInMs as number)
+    await vi.waitFor(() => expect(delays().length).toBeGreaterThanOrEqual(5), {
+      timeout: 2000,
+      interval: 5,
+    })
+    const [first, second, ...long] = delays()
+    for (const short of [first, second]) {
+      expect(short).toBeGreaterThanOrEqual(10)
+      expect(short).toBeLessThanOrEqual(30)
+    }
+    expect(long.slice(0, 3)).toEqual([50, 80, 80])
+
+    // No retry for longer than adoptBackoffMaxMs after the last back-off ended:
+    // the next failure is treated as a first one again.
+    await membershipBadgeWorkIdle()
+    cancelMembershipBadgeTimers()
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    const before = delays().length
+    await flushMembershipAwards(ctx, group)
+    const [again] = delays().slice(before)
+    expect(again).toBeGreaterThanOrEqual(10)
+    expect(again).toBeLessThanOrEqual(30)
   })
 
   it('gives up on a page larger than it asked for', async () => {
@@ -277,6 +314,67 @@ describe('membership badges against a misbehaving PDS', () => {
     ).toHaveLength(PAGES)
   })
 
+  it('keeps nothing of the response a kept record was read from', async () => {
+    setFlagsFromString('--expose-gc')
+    const gc = runInNewContext('gc') as () => void
+    membershipBadgeLimits.adoptMaxPages = 1000
+    const PAGES = 40
+    const heap: number[] = []
+    let page = 0
+    pds.listRecordsOverride = async () => {
+      gc()
+      heap.push(process.memoryUsage().heapUsed)
+      const p = page++
+      if (p >= PAGES) return { records: [] }
+      // Every string field a substring of a fresh 1 MB string, which a kept
+      // substring would keep alive.
+      const did = `did:plc:past${String(p).padStart(20, 'x')}`
+      const date = '2025-01-01T00:00:00.000Z'
+      const big = `${did}${date}${'p'.repeat(1_000_000)}`
+      const award = listedAward(
+        `3kaaaaaaaa${String(p).padStart(3, 'a')}`,
+        big.slice(0, did.length),
+        {
+          validFrom: big.slice(did.length, did.length + date.length),
+          createdAt: big.slice(did.length, did.length + date.length),
+        },
+      )
+      return { records: [award], cursor: `c${p}` }
+    }
+    await importGroup(group)
+    expect(page).toBe(PAGES + 1)
+    expect(heap[heap.length - 1] - heap[0]).toBeLessThan(10_000_000)
+    expect(
+      await groupDb
+        .selectFrom('membership_awards')
+        .select('rkey')
+        .where('member_did', 'like', 'did:plc:past%')
+        .execute(),
+    ).toHaveLength(PAGES)
+  })
+
+  it('takes over only records at their canonical URI', async () => {
+    const award = listedAward('3kaaaaaaaaaaa', 'did:plc:past1')
+    pds.listRecordsOverride = async () => ({
+      records: [
+        { ...award, uri: `${award.uri}#/${'f'.repeat(8000)}` },
+        { ...award, uri: award.uri.replace(group, 'evil.example') },
+        { ...award, uri: `${award.uri}/extra` },
+        { ...listedAward('3kaaaaaaaaaab', 'did:plc:past2') },
+      ],
+    })
+    await importGroup(group)
+    expect(
+      (
+        await groupDb
+          .selectFrom('membership_awards')
+          .select('rkey')
+          .where('member_did', 'like', 'did:plc:past%')
+          .execute()
+      ).map((r) => r.rkey),
+    ).toEqual(['3kaaaaaaaaaab'])
+  })
+
   it('gives up once it has listed more records than its budget', async () => {
     membershipBadgeLimits.adoptMaxListed = 150
     let page = 0
@@ -377,6 +475,7 @@ describe('membership badges against a misbehaving PDS', () => {
     membershipBadgeLimits.bootRetryPauseMs = 0
     membershipBadgeLimits.bootRetryGroupBudgetMs = 80
     membershipBadgeLimits.adoptBackoffMs = 0
+    membershipBadgeLimits.adoptRetryMs = 0
     const good = `did:plc:good${seq}`
     // Each group gets its own database here.
     const dbs = new Map(

@@ -1,5 +1,7 @@
 /** The per-group badge queue and the flush that writes pending award rows to the PDS. See membership.ts. */
+import type { Kysely } from 'kysely'
 import type { AppContext } from '../context.js'
+import type { GroupDatabase } from '../db/schema.js'
 import { PerGroupQueue } from '../per-group-queue.js'
 import {
   BADGE_AWARD_COLLECTION,
@@ -8,7 +10,7 @@ import {
   buildAwardRecord,
   type AwardRow,
 } from './records.js'
-import { getMembershipVisibility, readSettings } from './settings.js'
+import { getMembershipVisibility, readSettings, awardsAdopted } from './settings.js'
 import {
   membershipBadgeLimits,
   pdsCall,
@@ -18,7 +20,7 @@ import {
 } from './pds.js'
 import { PENDING_ROW, isPending, countPending } from './awards.js'
 import { ensureDefinitionLocked } from './definition.js'
-import { adoptExistingAwardsLocked } from './takeover.js'
+import { adoptExistingAwardsLocked, adoptionBackoff } from './takeover.js'
 
 export interface FlushResult {
   /** PDS writes (puts and deletes) that succeeded in this flush. */
@@ -37,8 +39,19 @@ const inflight = new Set<Promise<void>>()
 const flushScheduled = new Set<string>()
 
 /**
- * Groups a group.destroy is tearing down: no new flush is scheduled, and a flush
- * already queued publishes nothing new. Cleared when the destroy fails.
+ * Per group, rows whose last write failed for a reason of their own (a 4xx
+ * other than 401/429), and when. A flush from the top tries them after every
+ * other pending row, oldest failure first, so they cannot hold the rest up.
+ */
+const failedRows = new Map<string, Map<string, number>>()
+
+/** Per group, the timer that flushes it again once its takeover back-off ends. */
+const retryTimers = new Map<string, ReturnType<typeof setTimeout>>()
+
+/**
+ * Groups a group.destroy is tearing down: no new flush is scheduled, and any
+ * flush but the destroy's own stops before its next write. Cleared when the
+ * destroy commits (the group is then retired) or fails.
  */
 export const retiringGroups = new Set<string>()
 
@@ -95,6 +108,69 @@ export async function runOnQueueBefore<T>(
   return { ran: true, value: (await job) as T }
 }
 
+/**
+ * Forget the in-memory badge state of a destroyed group: failed-row marks and
+ * a pending takeover retry.
+ */
+export function forgetGroupFlushState(groupDid: string): void {
+  failedRows.delete(groupDid)
+  clearTimeout(retryTimers.get(groupDid))
+  retryTimers.delete(groupDid)
+}
+
+/** Cancel every pending takeover retry timer. For tests and shutdown. */
+export function cancelMembershipBadgeTimers(): void {
+  for (const timer of retryTimers.values()) clearTimeout(timer)
+  retryTimers.clear()
+}
+
+/**
+ * Once the group's takeover back-off ends, flush it again — the takeover is
+ * retried then, not only at the next membership change. At most one timer per
+ * group; unref'd, so it never keeps the process alive.
+ */
+function retryTakeoverLater(ctx: AppContext, groupDid: string): void {
+  const backoff = adoptionBackoff.get(groupDid)
+  if (!backoff || retryTimers.has(groupDid)) return
+  const timer = setTimeout(
+    () => {
+      retryTimers.delete(groupDid)
+      scheduleMembershipFlush(ctx, groupDid)
+    },
+    Math.max(0, backoff.until - Date.now()) + 1,
+  )
+  timer.unref()
+  retryTimers.set(groupDid, timer)
+}
+
+/**
+ * The group's pending rows in the order a flush from the top writes them:
+ * oldest first (`created_at`, then `rkey`), except that rows whose last write
+ * failed for a reason of their own go last, oldest failure first.
+ */
+async function pendingInFlushOrder(
+  groupDb: Kysely<GroupDatabase>,
+  groupDid: string,
+): Promise<string[]> {
+  const rows = await groupDb
+    .selectFrom('membership_awards')
+    .select('rkey')
+    .where(PENDING_ROW)
+    .orderBy('created_at')
+    .orderBy('rkey')
+    .execute()
+  const failed = failedRows.get(groupDid)
+  if (!failed?.size) return rows.map((r) => r.rkey)
+  const first: string[] = []
+  const last: string[] = []
+  for (const { rkey } of rows) (failed.has(rkey) ? last : first).push(rkey)
+  // Forget marks of rows no longer pending (written or gone some other way).
+  const pending = new Set(rows.map((r) => r.rkey))
+  for (const rkey of failed.keys()) if (!pending.has(rkey)) failed.delete(rkey)
+  last.sort((a, b) => failed.get(a)! - failed.get(b)!)
+  return [...first, ...last]
+}
+
 /** Run `fn` on the group's queue without waiting for it. Never throws. */
 export function inBackground(
   ctx: AppContext,
@@ -136,19 +212,26 @@ export function scheduleMembershipFlush(ctx: AppContext, groupDid: string): void
  * Each row is re-read immediately before its write, so a row changed or erased
  * since the flush started is written as it is now. The flush stops at the
  * first error that says the PDS is unavailable ({@link stopsFlush}), leaving the
- * rest pending; any other failed write is logged and the flush moves on.
+ * rest pending; any other failed write is logged, the row marked so later
+ * flushes try it after the others, and the flush moves on.
  *
  * It starts no new write once `flushBudgetMs` has passed since any takeover
- * finished, or after `deadline` (which
- * also cuts every PDS call to the time left). Stopped for time with rows still
- * pending, it schedules a fresh flush at the back of the queue to carry on, so
- * other work queued for the group meanwhile gets its turn.
+ * finished (having written at least one row), or after `deadline` (which also
+ * cuts every PDS call to the time left). Stopped for time, it queues a job at
+ * the back of the queue that carries on with the rows it had not reached
+ * (`resume`) — never back to the first row, so the chain ends — and other work
+ * queued for the group meanwhile gets its turn.
+ *
+ * While the group is being destroyed only the destroy's own flush
+ * (`publishedOnly`) runs: any other stops before its next write and does not
+ * carry on, so it never holds the destroy up or publishes a new award. If the
+ * destroy fails, `abort()` schedules a fresh flush.
  *
  * Under visibility `none` an award that was never published stays unpublished;
  * already-published awards keep being updated, ended and erased. With
- * `publishedOnly` — and for a group being destroyed — never-published awards
- * are skipped whatever the visibility, and a group whose existing records have
- * not been taken over yet is left alone: it has published nothing.
+ * `publishedOnly` never-published awards are skipped whatever the visibility,
+ * and a group whose existing records have not been taken over yet is left
+ * alone: it has published nothing.
  *
  * Every write swaps on the CID the service last wrote (none, for an award never
  * published), so a write the service gave up on cannot land later over a newer
@@ -158,38 +241,39 @@ export function scheduleMembershipFlush(ctx: AppContext, groupDid: string): void
 export async function flushLocked(
   ctx: AppContext,
   groupDid: string,
-  opts: { publishedOnly?: boolean; deadline?: number } = {},
+  opts: { publishedOnly?: boolean; deadline?: number; resume?: readonly string[] } = {},
 ): Promise<FlushResult> {
   if (retiredGroups.has(groupDid)) return { written: 0, pending: 0 }
+  const publishedOnly = opts.publishedOnly === true
+  // A destroy has started: leave the group to its own flush.
+  const preempted = () => retiringGroups.has(groupDid) && !publishedOnly
   const groupDb = ctx.groupDbs.get(groupDid)
   if ((await countPending(groupDb)) === 0) return { written: 0, pending: 0 }
-  const publishedOnly = opts.publishedOnly === true || retiringGroups.has(groupDid)
   const { deadline } = opts
 
   let written = 0
-  if (publishedOnly && (await readSettings(groupDb))?.membership_awards_adopted !== 1) {
+  if (preempted() || (publishedOnly && !awardsAdopted(await readSettings(groupDb)))) {
     return { written, pending: await countPending(groupDb) }
   }
   if (!(await adoptExistingAwardsLocked(ctx, groupDid, groupDb, deadline))) {
+    retryTakeoverLater(ctx, groupDid)
     return { written, pending: await countPending(groupDb) }
   }
   // Counted from here, so a flush that follows a slow takeover still writes.
   const yieldAt = Date.now() + membershipBadgeLimits.flushBudgetMs
 
   const visibility = await getMembershipVisibility(groupDb)
-  const rkeys = await groupDb
-    .selectFrom('membership_awards')
-    .select('rkey')
-    .where(PENDING_ROW)
-    .orderBy('created_at')
-    .orderBy('rkey')
-    .execute()
+  const rkeys = opts.resume ?? (await pendingInFlushOrder(groupDb, groupDid))
 
   let definition: StrongRef | undefined
-  let outOfTime = false
-  for (const { rkey } of rkeys) {
-    if (Date.now() >= yieldAt || (deadline !== undefined && Date.now() >= deadline)) {
-      outOfTime = true
+  let attempted = 0
+  let stoppedAt: number | undefined
+  for (let i = 0; i < rkeys.length; i++) {
+    const rkey = rkeys[i]
+    if (preempted()) break
+    const now = Date.now()
+    if ((attempted > 0 && now >= yieldAt) || (deadline !== undefined && now >= deadline)) {
+      stoppedAt = i
       break
     }
 
@@ -225,6 +309,7 @@ export async function flushLocked(
       }
     }
 
+    attempted++
     try {
       if (row.erased) {
         await pdsCall(
@@ -283,22 +368,27 @@ export async function flushLocked(
           .execute()
       }
       written++
+      failedRows.get(groupDid)?.delete(rkey)
     } catch (err) {
       ctx.logger.warn(
         { err, groupDid, rkey, memberDid: row.member_did },
         'membership badge: award write failed; left pending for retry',
       )
       if (stopsFlush(err)) break
+      let failed = failedRows.get(groupDid)
+      if (!failed) failedRows.set(groupDid, (failed = new Map()))
+      failed.set(rkey, Date.now())
     }
   }
 
   const pending = await countPending(groupDb)
-  if (outOfTime && pending > 0) {
+  if (stoppedAt !== undefined && !retiringGroups.has(groupDid)) {
+    const rest = rkeys.slice(stoppedAt)
     ctx.logger.info(
-      { groupDid, written, pending },
+      { groupDid, written, pending, left: rest.length },
       'membership badge: flush paused at its time limit; continuing in a new job',
     )
-    scheduleMembershipFlush(ctx, groupDid)
+    inBackground(ctx, groupDid, 'flush', () => flushLocked(ctx, groupDid, { resume: rest }))
   }
   return { written, pending }
 }

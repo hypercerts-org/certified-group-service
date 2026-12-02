@@ -77,5 +77,11 @@ export async function finalizeGroup(ctx: AppContext, params: FinalizeGroupParams
   // Publish the group's membership badge definition and the owner's award.
   // Best-effort: registration and import never fail on a badge write; anything
   // left unwritten is retried by the next membership change or settings.set.
-  await initMembershipBadges(ctx, groupDid, ownerDid, handle)
+  await initMembershipBadges(
+    ctx,
+    groupDid,
+    ownerDid,
+    handle,
+    action === 'group.register' ? 'register' : 'import',
+  )
 }
