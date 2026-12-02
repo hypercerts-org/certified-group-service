@@ -47,7 +47,7 @@
         },
         {
           "name": "ReservedRecord",
-          "description": "The write would write a membership badge record: the membership badge definition's key, a definition with badgeType membership, an award citing the group's membership badge definition, or an award the group service manages. Those records are written only by the group service, for every caller including admins and API keys."
+          "description": "The write would write a membership badge record: the membership badge definition's key, a definition with badgeType membership, an award citing the group's membership badge definition, or an award the group service manages. Those records are written only by the group service, for every caller including admins and API keys. An award whose badge.uri is not a valid at-uri is refused as InvalidRequest."
         }
       ]
     }

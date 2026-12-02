@@ -80,17 +80,26 @@ The service publishes membership as `app.certified.badge.award` records in the
 membership period). You can't create, edit or delete them yourself:
 `repo.createRecord` / `putRecord` / `deleteRecord` answer `403 ReservedRecord`
 to any membership definition, any award citing the group's membership
-definition, and any award the service manages — for admins and API keys too.
+definition, and any award the service manages — for admins and API keys too —
+and `400 InvalidRequest` to an award whose `badge.uri` is not a valid at-uri.
 Endorsement awards and your own definitions are unaffected. `member.add`,
 `member.remove`, `role.set`, ownership changes and `group.destroy` (which ends
-every open award) maintain them.
+the published awards, best-effort) maintain them.
+
+- **Which awards are memberships:** only those whose `badge.uri` is exactly
+  `at://<groupDid>/app.certified.badge.definition/2222222222222` (string
+  compare, the group's DID) with a DID subject; ideally also check that
+  definition has `badgeType: "membership"` and `allowedIssuers` exactly the
+  group. Every other award in the group's repo is not a membership, even if its
+  definition names the group as issuer.
 
 - `member.remove` **ends** the award (`validUntil`) by default; pass
   `eraseHistory: true` to delete all of that member's awards. Erasing needs
   admin/owner, **even for self-removal** — a plain member gets `403`. An
   admin/owner can also erase a **former** member's awards (`eraseHistory: true`
   on a non-member who still has awards → `200`; no awards → `404
-MemberNotFound`). A former member can't erase their own.
+MemberNotFound`), but an admin can't erase a former admin's or owner's
+  (`403`; the owner can). A former member can't erase their own.
 - `member.list` items carry `membershipAward: { uri, cid }` once published.
   **Match by `uri`, never `cid`** — a role change rewrites the award and
   changes its CID.

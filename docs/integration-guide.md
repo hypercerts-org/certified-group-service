@@ -509,8 +509,19 @@ fixed key `2222222222222`, so its URI is
 the awards instead. You do not write these records yourself — the service does,
 with the group's credentials, in the background after `member.add`,
 `member.remove`, `role.set`, `ownershipTransfer.accept`, `admin.setOwner`,
-group registration and `group.destroy` (which ends every open award). Record shapes and the full lifecycle:
+group registration and `group.destroy` (which ends the awards already
+published, best-effort). Record shapes and the full lifecycle:
 [API reference → Membership badges](./api-reference.md#membership-badges).
+
+To check membership from the records alone, treat an award in the group's repo
+as a membership award only if its `badge.uri` is exactly
+`at://<groupDid>/app.certified.badge.definition/2222222222222` (a plain string
+comparison, the group's DID, not a handle) and its `subject` is a DID; ideally
+also check that the definition there has `badgeType: "membership"` and
+`allowedIssuers` exactly `[{ did: <groupDid> }]`. Every other award in the
+collection — endorsements, and awards citing other definitions, even ones whose
+`allowedIssuers` is the group — is not a membership award. See
+[Reading them](./api-reference.md#membership-badges).
 
 Whether awards are written is the group setting `membershipVisibility`:
 
@@ -646,7 +657,7 @@ Destroy is **lossy and irreversible** — plan for it before calling:
 
 - **Export the audit log first if you need it.** `app.certified.group.audit.query` works only while the group lives; destroy deletes the audit log along with the rest of the per-group data. The destroy itself is not written to that log (it is deleted in the same step) — only to the service's operational log.
 - **Re-import resurrects the account, not the group's history.** You can `app.certified.group.import` the surviving account, but the group starts with no authorship history. Records still on the group's PDS are untracked. A `putRecord` caller with create access but without `putAnyRecord` access can only write at an unused key. Updating a surviving record requires both permissions.
-- **Membership badges are ended, not deleted.** Destroy sets `validUntil` on every published open badge award before it drops the group (best-effort, about 30 seconds at most; awards it cannot reach in time stay open). Erase members' history first if the records should not stay. A later re-import takes the old awards over instead of opening a second one for the owner.
+- **Membership badges are ended, not deleted — best-effort.** Destroy sets `validUntil` on every _published_ open badge award before it drops the group. It spends at most about 30 seconds on this, counted from the call, including any wait for badge writes already queued; awards it cannot reach in time stay open, and destroy goes ahead anyway. Erase members' history first if their records should not stay. The owner's award cannot be erased (the owner cannot be removed), so it always stays as ended history. A later re-import takes the old awards over instead of opening a second one for the owner.
 - **Clean up the DID document and app password yourself.** For `register`-created groups the `certified_group` entry in the DID document is left in place — remove it as the DID controller if you no longer want requests routed to the service. The stored app password is likewise not revoked at the PDS (the service cannot); revoke it directly against the account if that matters.
 
 ## Error handling

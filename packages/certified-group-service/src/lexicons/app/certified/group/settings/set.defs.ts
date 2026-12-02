@@ -24,7 +24,7 @@ export const $output = /*#__PURE__*/ l.jsonPayload({"groupDid":/*#__PURE__*/ l.s
 export type $Output<B = l.BinaryData> = l.InferPayload<typeof $output, B>;
 export type $OutputBody<B = l.BinaryData> = l.InferPayloadBody<typeof $output, B>;
 
-/** Change the group's settings. Requires admin or owner role. Changing membershipVisibility never rewrites existing records. When the resulting value is public or memberChoice, the call also reconciles the group's membership badge awards: it opens an award for every current member who lacks one, re-verifies the badge definition and retries award writes left pending by an earlier failure. The reconciliation is queued: the call returns before the awards are written to the group's repo. Setting none writes nothing; existing awards stay. */
+/** Change the group's settings. Requires admin or owner role. The value itself is not written into any record. When the resulting value is public or memberChoice, the call also reconciles the group's membership badge awards, which can rewrite existing ones: it opens an award for every current member who lacks one, rewrites awards whose role note drifted, ends awards of DIDs that are no longer members, re-verifies the badge definition (rewriting every published award if it changed) and retries award writes left pending by an earlier failure. The reconciliation is queued: the call returns before the awards are written to the group's repo. Setting none opens no awards; awards already published stay and keep being updated, ended and erased as memberships change. */
 const main = /*#__PURE__*/ l.procedure($nsid, $params, $input, $output, ["Unauthorized","Forbidden","InvalidMembershipVisibility"]);
 
 export { main };
@@ -43,7 +43,7 @@ type AwardSync = { $type?: "app.certified.group.settings.set#awardSync";
   "backfilled":number;
 
   /**
-   * Award records waiting to be written to (or deleted from) the group's repo when the call returned, backfilled awards included. They are written in the background; a failed write is retried by the group's next membership change or settings.set.
+   * Award records waiting to be written to (or deleted from) the group's repo when the call returned, backfilled awards included. They are written in the background; a failed write is retried by the group's next membership change, the next settings.set, or once when the service next starts.
    */
   "queued":number };
 

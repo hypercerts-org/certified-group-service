@@ -394,13 +394,22 @@ that says the PDS is unavailable — a timeout, a transport error, a 5xx, 429 or
 is logged and the flush moves on. Pending rows are picked up by the group's next
 flush: the next membership change, `settings.set`, or the retry the service
 runs once at startup (`retryPendingMembershipAwards`, one group at a time, only
-groups with pending rows, in the background after `listen`). That retry is not a
-backfill: it opens no rows.
+groups with pending rows, in the background after `listen`; each group bounded
+by `bootRetryGroupBudgetMs`, so one slow or hostile PDS cannot hold up the
+rest). That retry is not a backfill: it opens no rows.
+
+**Writes swap on the last CID.** Every award and definition write passes `swapRecord` with the CID the service expects at the key (for an award, the one it last wrote, `membership_awards.cid`; `null` for a first write). A call abandoned at its timeout can still commit on
+the PDS later; the swap makes that late write fail instead of undoing a newer
+one. On `InvalidSwap` the flush re-reads the record and writes once more over
+what is there. Not covered: a late first write landing after the row was erased
+and its record deleted recreates the record (the next flush does not know of
+it).
 
 **Backfill and reconciliation.** `syncMembershipAwards` reconciles every
 current member and every DID with an open award, locally, and returns
-`{ backfilled, queued }`; in the background it re-verifies the definition and
-flushes. `settings.set` runs it whenever the resulting visibility is `public`
+`{ backfilled, queued }`; in the background it re-verifies the definition (at
+most once per `definitionVerifyIntervalMs` per group) and flushes. At most one
+sync job waits per group (`syncScheduled`), as for flushes. `settings.set` runs it whenever the resulting visibility is `public`
 or `memberChoice`. It is idempotent and is how groups that predate this feature
 get all their awards; until then, a member gets one when a membership operation
 touches them.
@@ -416,25 +425,44 @@ the lexicon requires a TID key), so its URI follows from the group DID. It is
 written at `register` / `import` and otherwise before the group's first award.
 A record already at that key is adopted only if it is canonical —
 `badgeType: "membership"` and `allowedIssuers` exactly the group DID — and
-overwritten otherwise. Its CID is cached in `group_settings`; a sync reads the
+overwritten otherwise; so is one a member wrote (it has a
+`group_record_authors` row). Its CID is cached in `group_settings`; a sync reads the
 record again, and when the CID changed it bumps the revision of every published
-award, so they are rewritten to cite the current CID. The description is the
-group's display name reduced to bounded plain text (`plainTextName`).
+award, so they are rewritten to cite the current CID. The description names the
+group by handle, else DID, reduced to bounded plain text (`plainTextName`). It
+never reads the group's profile: members can write that.
 
 **Re-import.** An account destroyed and imported again still holds its old
 awards. Before the group's first award write, the flush lists the repo's
-`app.certified.badge.award` records that cite the group's definition and takes
-them over (`adoptExistingAwardsLocked`): an open award of a current member
-becomes that member's row (replacing an unpublished row opened at
+`app.certified.badge.award` records that cite exactly the group's definition URI
+and takes them over (`adoptExistingAwardsLocked`): an open award of a current
+member becomes that member's row (replacing an unpublished row opened at
 registration), other open awards are ended, ended ones are tracked as they are.
+A record with a `group_record_authors` row was written by a member through the
+repo endpoints (the service never writes one for its own records): it is
+tracked as an erased row, so the flush deletes it and its authorship row.
 `membership_awards_adopted` makes this a one-time step. Until the listing has
 succeeded no award is written, so the owner cannot end up with two open awards.
 
-**Destroy.** `group.destroy` ends every published open award and flushes them
-(`endMembershipAwardsForDestroy`, bounded by
-`membershipBadgeLimits.destroyBudgetMs`), then retires the group so any badge
-work still queued for it is dropped. `initMembershipBadges` at the next
-registration un-retires it.
+The group's PDS may be hostile (`group.import` accepts any https PDS), so the
+listing is bounded: pages are filtered as they arrive and only validated fields
+kept; `adoptMaxPages`, `adoptBudgetMs`, a page no larger than requested and a
+cursor that never repeats. Breaking a bound fails the takeover
+(`AdoptionLimitError`): rows stay pending and the group is not listed again
+for `adoptBackoffMs`, doubling to `adoptBackoffMaxMs`. `PdsAgentPool` also caps
+every response from a group's PDS at `MAX_PDS_RESPONSE_BYTES` (4 MiB,
+`sizeLimitedFetch`).
+
+**Destroy.** `endMembershipAwardsForDestroy` first marks the group retiring
+(no new flush or sync is scheduled, and a queued flush publishes nothing new),
+then queues a job that ends every published open row and flushes them. The
+`destroyBudgetMs` deadline starts at the call: if the queue has not reached the
+job by then it is cancelled, and every PDS call in it is cut to the time left.
+It returns a teardown: `commit()` after the global transaction retires the
+group (queued badge work is dropped), `abort()` if the transaction failed
+reopens the rows it ended (same `valid_until`, member still present, no other
+open row) and resumes work. `initMembershipBadges` at the next registration
+un-retires the group.
 
 **Reserved records.** `repo.createRecord` / `putRecord` / `deleteRecord` call
 `assertNotReservedBadgeRecord` after the RBAC check: the definition key, any
