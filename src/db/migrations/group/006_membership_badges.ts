@@ -63,11 +63,15 @@ export async function up(db: Kysely<unknown>): Promise<void> {
     .execute()
 
   // A group that already has members existed before membership badges: the
-  // service never wrote an award for it, so there is nothing to take over. A
-  // group being registered or imported runs this before its owner is seeded,
-  // gets no row, and is marked by initMembershipBadges.
+  // service never wrote an award for it, so there is nothing to take over —
+  // unless a member wrote one through the repo endpoints (it has an authorship
+  // row). Such a group is left unmarked, so its takeover runs and deletes those
+  // forgeries. A group being registered or imported runs this before its owner
+  // is seeded, gets no row, and is marked by initMembershipBadges.
   await sql`INSERT INTO group_settings (id, membership_awards_adopted)
-            SELECT 1, 1 WHERE EXISTS (SELECT 1 FROM group_members)`.execute(db)
+            SELECT 1, 1 WHERE EXISTS (SELECT 1 FROM group_members)
+              AND NOT EXISTS (SELECT 1 FROM group_record_authors
+                               WHERE collection = 'app.certified.badge.award')`.execute(db)
 }
 
 export async function down(db: Kysely<unknown>): Promise<void> {
