@@ -35,6 +35,9 @@ export class CgsWorld extends World implements HttpSink {
   apiKeyRef?: string
   ownerApiKeyRef?: string
   memberApiKeyRef?: string
+  /** The member's tracked membership badge award, captured before a removal so
+   *  later steps can check what happened to that exact record. */
+  memberAwardUri?: string
 
   get env() {
     return testEnv
