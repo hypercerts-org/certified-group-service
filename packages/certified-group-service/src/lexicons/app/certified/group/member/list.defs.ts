@@ -33,9 +33,9 @@ export { $lxm };
 type Member = { $type?: "app.certified.group.member.list#member";"did":l.DidString;"role":"member" | "admin" | "owner" | l.UnknownString;"addedBy"?:l.DidString;"addedAt":l.DatetimeString;
 
   /**
-   * The member's own publish choice, applied when the group's memberVisibility is perMember.
+   * The member's own publish choice, applied when the group's memberVisibility is perMember. Always present from services that support public membership; treat a missing value as true.
    */
-  "public":boolean;
+  "public"?:boolean;
 
   /**
    * The member's public role title.
@@ -49,6 +49,6 @@ type Member = { $type?: "app.certified.group.member.list#member";"did":l.DidStri
 
 export type { Member };
 
-const member = /*#__PURE__*/ l.typedObject<Member>($nsid, "member", /*#__PURE__*/ l.object({"did":/*#__PURE__*/ l.string({"format":"did"}),"role":/*#__PURE__*/ l.string<{"knownValues":["member","admin","owner"]}>(),"addedBy":/*#__PURE__*/ l.optional(/*#__PURE__*/ l.string({"format":"did"})),"addedAt":/*#__PURE__*/ l.string({"format":"datetime"}),"public":/*#__PURE__*/ l.boolean(),"note":/*#__PURE__*/ l.optional(/*#__PURE__*/ l.string()),"awardUri":/*#__PURE__*/ l.optional(/*#__PURE__*/ l.string({"format":"at-uri"}))}));
+const member = /*#__PURE__*/ l.typedObject<Member>($nsid, "member", /*#__PURE__*/ l.object({"did":/*#__PURE__*/ l.string({"format":"did"}),"role":/*#__PURE__*/ l.string<{"knownValues":["member","admin","owner"]}>(),"addedBy":/*#__PURE__*/ l.optional(/*#__PURE__*/ l.string({"format":"did"})),"addedAt":/*#__PURE__*/ l.string({"format":"datetime"}),"public":/*#__PURE__*/ l.optional(/*#__PURE__*/ l.boolean()),"note":/*#__PURE__*/ l.optional(/*#__PURE__*/ l.string()),"awardUri":/*#__PURE__*/ l.optional(/*#__PURE__*/ l.string({"format":"at-uri"}))}));
 
 export { member };

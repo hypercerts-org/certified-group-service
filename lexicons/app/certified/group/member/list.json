@@ -51,7 +51,7 @@
     },
     "member": {
       "type": "object",
-      "required": ["did", "role", "addedAt", "public"],
+      "required": ["did", "role", "addedAt"],
       "properties": {
         "did": {
           "type": "string",
@@ -71,7 +71,7 @@
         },
         "public": {
           "type": "boolean",
-          "description": "The member's own publish choice, applied when the group's memberVisibility is perMember."
+          "description": "The member's own publish choice, applied when the group's memberVisibility is perMember. Always present from services that support public membership; treat a missing value as true."
         },
         "note": {
           "type": "string",

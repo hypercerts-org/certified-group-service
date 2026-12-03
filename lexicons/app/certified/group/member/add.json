@@ -40,7 +40,7 @@
         "encoding": "application/json",
         "schema": {
           "type": "object",
-          "required": ["memberDid", "role", "addedBy", "addedAt", "public"],
+          "required": ["memberDid", "role", "addedBy", "addedAt"],
           "properties": {
             "memberDid": {
               "type": "string",
@@ -60,7 +60,7 @@
             },
             "public": {
               "type": "boolean",
-              "description": "The member's own publish choice, applied when the group's memberVisibility is perMember."
+              "description": "The member's own publish choice, applied when the group's memberVisibility is perMember. Always present from services that support public membership; treat a missing value as true."
             },
             "note": {
               "type": "string",

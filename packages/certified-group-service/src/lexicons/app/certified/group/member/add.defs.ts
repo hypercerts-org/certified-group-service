@@ -19,7 +19,7 @@ export const $input = /*#__PURE__*/ l.jsonPayload({"repo":/*#__PURE__*/ l.option
 export type $Input<B = l.BinaryData> = l.InferPayload<typeof $input, B>;
 export type $InputBody<B = l.BinaryData> = l.InferPayloadBody<typeof $input, B>;
 
-export const $output = /*#__PURE__*/ l.jsonPayload({"memberDid":/*#__PURE__*/ l.string({"format":"did"}),"role":/*#__PURE__*/ l.string<{"knownValues":["member","admin"]}>(),"addedBy":/*#__PURE__*/ l.string({"format":"did"}),"addedAt":/*#__PURE__*/ l.string({"format":"datetime"}),"public":/*#__PURE__*/ l.boolean(),"note":/*#__PURE__*/ l.optional(/*#__PURE__*/ l.string()),"awardUri":/*#__PURE__*/ l.optional(/*#__PURE__*/ l.string({"format":"at-uri"}))});
+export const $output = /*#__PURE__*/ l.jsonPayload({"memberDid":/*#__PURE__*/ l.string({"format":"did"}),"role":/*#__PURE__*/ l.string<{"knownValues":["member","admin"]}>(),"addedBy":/*#__PURE__*/ l.string({"format":"did"}),"addedAt":/*#__PURE__*/ l.string({"format":"datetime"}),"public":/*#__PURE__*/ l.optional(/*#__PURE__*/ l.boolean()),"note":/*#__PURE__*/ l.optional(/*#__PURE__*/ l.string()),"awardUri":/*#__PURE__*/ l.optional(/*#__PURE__*/ l.string({"format":"at-uri"}))});
 
 export type $Output<B = l.BinaryData> = l.InferPayload<typeof $output, B>;
 export type $OutputBody<B = l.BinaryData> = l.InferPayloadBody<typeof $output, B>;
