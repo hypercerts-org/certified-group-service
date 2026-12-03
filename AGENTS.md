@@ -46,6 +46,7 @@ and apply it, don't write a changeset from memory.
 - **Record authorship is immutable**: `onConflict(...).doNothing()` preserves original author on putRecord. Used to gate cross-author mutations — only admins can `putAnyRecord` or `deleteAnyRecord`; members can only edit/delete records they authored. For untracked keys, `putRecord` first requires `createRecord` access. Unless the caller's role permits `putAnyRecord` and any API key has the matching collection's `update` scope, the handler sends `swapRecord: null` (create-only).
 - **Profile edits** (`app.bsky.actor.profile` + rkey `self`) use a special operation `putRecord:profile` requiring admin, regardless of authorship.
 - **`datetime('now')` is step-stable, not transaction-stable**: each `prepare().run()` maps to a separate `sqlite3_step()`, so two INSERTs in the same transaction can produce different timestamps. When the same timestamp must appear in multiple tables, read it back from the first INSERT and reuse it.
+- **Public membership** (`src/membership/publish.ts`): the service, and only the service, writes the group's `membership` badge definition and one `app.certified.badge.award` per published member into the group's repo; the member accepts it from their own repo. Every change goes through `applyMembershipChange` (save intent → `reconcile` against `group_settings.member_visibility`, `group_members.public`/`note` and the `membership_awards` table, under `ctx.membershipLock`), or `endMembership` for removal (PDS write first, roster second). `reconcile` is idempotent and is the retry path for every failure, including `admin.syncMemberships`. Awards get a pre-generated TID rkey so a failed batch can delete what may have landed. `createRecord`/`putRecord`/`deleteRecord` call `assertNotMembershipWrite`: any member can write to the group's repo, so without it a member could publish a membership in the group's name. Don't add another writer of these records, and don't edit an award except through `reconcile` — a changed award needs the member's acceptance again.
 - **Synchronous SQLite is load-bearing for concurrency**: the driver is `better-sqlite3` (sync) on Node's single event loop, so a `raw.transaction(...)` runs to completion without yielding — handlers cannot interleave _within_ a transaction, only at `await` boundaries _between_ DB calls. Several read-modify-write flows depend on this. Indivisible statements are not sufficient on their own, though: a validate-then-write sequence spanning an `await` can still act on state another handler invalidated in between, so the ownership operations (`ownershipTransfer.propose`/`accept`/`cancel` and `admin.setOwner`) run under a per-group serialization boundary — `ctx.ownershipLock.run(groupDid, fn)` (`src/transfer/ownership-lock.ts`), an in-process promise queue per group. Hold it around validation plus mutation only; resolution (network I/O) stays outside. `member.remove`/`role.set` stay outside it, so `accept` re-reads its recipient's membership immediately before `transferOwner`; and because the lock dies with the process, two writes that must not come apart across a crash are ordered so the harmless half survives (`admin.setOwner` clears the pending proposal _before_ it transfers). Don't switch to an async driver (`node:sqlite` worker, libsql, parallel pool), or run several processes against one group DB, without re-auditing these flows. See `src/db/sqlite.ts` and the Concurrency model in `docs/architecture.md`.
 
 ## Testing
@@ -100,10 +101,10 @@ Thresholds and a reference snapshot below. Run `pnpm test:coverage` for the curr
 
 | Metric     | Coverage | Threshold |
 | ---------- | -------- | --------- |
-| Statements | 95.84%   | 95        |
-| Branches   | 91.60%   | 91        |
-| Functions  | 94.38%   | 94        |
-| Lines      | 95.84%   | 95        |
+| Statements | 96.15%   | 96        |
+| Branches   | 92.32%   | 92        |
+| Functions  | 94.91%   | 94        |
+| Lines      | 96.15%   | 96        |
 
 ### Known gaps (highest impact first)
 

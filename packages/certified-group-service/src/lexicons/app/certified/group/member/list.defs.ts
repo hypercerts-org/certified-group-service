@@ -30,10 +30,25 @@ type $lxm = typeof $lxm;
 
 export { $lxm };
 
-type Member = { $type?: "app.certified.group.member.list#member";"did":l.DidString;"role":"member" | "admin" | "owner" | l.UnknownString;"addedBy"?:l.DidString;"addedAt":l.DatetimeString };
+type Member = { $type?: "app.certified.group.member.list#member";"did":l.DidString;"role":"member" | "admin" | "owner" | l.UnknownString;"addedBy"?:l.DidString;"addedAt":l.DatetimeString;
+
+  /**
+   * The member's own publish choice, applied when the group's memberVisibility is perMember.
+   */
+  "public":boolean;
+
+  /**
+   * The member's public role title.
+   */
+  "note"?:string;
+
+  /**
+   * The membership award the group currently publishes for this member, if any. The member still has to accept it before apps show the membership.
+   */
+  "awardUri"?:l.AtUriString };
 
 export type { Member };
 
-const member = /*#__PURE__*/ l.typedObject<Member>($nsid, "member", /*#__PURE__*/ l.object({"did":/*#__PURE__*/ l.string({"format":"did"}),"role":/*#__PURE__*/ l.string<{"knownValues":["member","admin","owner"]}>(),"addedBy":/*#__PURE__*/ l.optional(/*#__PURE__*/ l.string({"format":"did"})),"addedAt":/*#__PURE__*/ l.string({"format":"datetime"})}));
+const member = /*#__PURE__*/ l.typedObject<Member>($nsid, "member", /*#__PURE__*/ l.object({"did":/*#__PURE__*/ l.string({"format":"did"}),"role":/*#__PURE__*/ l.string<{"knownValues":["member","admin","owner"]}>(),"addedBy":/*#__PURE__*/ l.optional(/*#__PURE__*/ l.string({"format":"did"})),"addedAt":/*#__PURE__*/ l.string({"format":"datetime"}),"public":/*#__PURE__*/ l.boolean(),"note":/*#__PURE__*/ l.optional(/*#__PURE__*/ l.string()),"awardUri":/*#__PURE__*/ l.optional(/*#__PURE__*/ l.string({"format":"at-uri"}))}));
 
 export { member };

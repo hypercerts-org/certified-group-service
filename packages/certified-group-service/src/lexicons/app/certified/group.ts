@@ -12,3 +12,4 @@ export * as ownershipTransfer from "./group/ownershipTransfer.js";
 export * as register from "./group/register.js";
 export * as repo from "./group/repo.js";
 export * as role from "./group/role.js";
+export * as settings from "./group/settings.js";

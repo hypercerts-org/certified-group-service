@@ -9,6 +9,7 @@ import {
   type AuthedMethodConfig,
 } from '../util.js'
 import type { Operation } from '../../rbac/permissions.js'
+import { assertNotMembershipWrite } from '../../membership/publish.js'
 
 export default function (server: Server, ctx: AppContext) {
   const config: AuthedMethodConfig = {
@@ -36,6 +37,13 @@ export default function (server: Server, ctx: AppContext) {
         { collection: input.collection },
         auth.credentials,
       )
+
+      // Membership badge records are written only by the service itself.
+      await assertNotMembershipWrite(ctx, groupDb, groupDid, callerDid, operation, {
+        collection: input.collection,
+        rkey: input.rkey,
+        record: input.record,
+      })
 
       // Forward to group's PDS via withAgent. Send the resolved group DID as
       // `repo` — the caller may have supplied a handle, which the PDS won't take.

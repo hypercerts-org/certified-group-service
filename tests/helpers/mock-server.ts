@@ -59,10 +59,25 @@ export async function createTestContext(overrides?: Partial<AppContext>): Promis
         com: {
           atproto: {
             repo: {
-              createRecord: async (_input: unknown) => ({
+              createRecord: async (input: { collection?: string; rkey?: string }) => ({
                 data: {
-                  uri: 'at://did:plc:testgroup/app.bsky.feed.post/abc123',
+                  uri: `at://did:plc:testgroup/${input?.collection ?? 'app.bsky.feed.post'}/${input?.rkey ?? 'abc123'}`,
                   cid: 'bafytest',
+                },
+              }),
+              applyWrites: async (input: {
+                writes: Array<{ $type: string; collection: string; rkey: string }>
+              }) => ({
+                data: {
+                  results: input.writes.map((w) =>
+                    w.$type.endsWith('#delete')
+                      ? { $type: 'com.atproto.repo.applyWrites#deleteResult' }
+                      : {
+                          $type: w.$type + 'Result',
+                          uri: `at://did:plc:testgroup/${w.collection}/${w.rkey}`,
+                          cid: 'bafytest',
+                        },
+                  ),
                 },
               }),
               deleteRecord: async () => ({ data: {} }),
@@ -112,6 +127,7 @@ export async function createTestContext(overrides?: Partial<AppContext>): Promis
     memberIndex,
     pendingTransfers: new PendingTransferStore(),
     ownershipLock: new OwnershipLock(),
+    membershipLock: new OwnershipLock(),
     logger: {
       info: () => {},
       error: () => {},

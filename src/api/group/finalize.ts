@@ -2,6 +2,7 @@ import type { AppContext } from '../../context.js'
 import { activeEncryptionKey } from '../../config.js'
 import { ConflictError } from '../../errors.js'
 import { encrypt } from '../../pds/credentials.js'
+import { applyMembershipChange } from '../../membership/publish.js'
 
 export interface FinalizeGroupParams {
   /** DID of the group account (created by register, or pre-existing for import). */
@@ -27,8 +28,9 @@ export interface FinalizeGroupParams {
 /**
  * Shared tail of `group.register` and `group.import`: persist the group's
  * credentials, initialise its per-group database, seed the owner, and audit-log
- * the operation. Everything before this differs between the two (register
- * creates an account and signs a PLC op; import logs in to an existing one),
+ * the operation, then publish the owner's membership award. Everything before
+ * this differs between the two (register creates an account and signs a PLC
+ * op; import logs in to an existing one),
  * but from credential storage onward the two are identical save for the
  * recovery key and the audit action.
  *
@@ -71,4 +73,13 @@ export async function finalizeGroup(ctx: AppContext, params: FinalizeGroupParams
 
   // Audit log the group creation/import
   await ctx.audit.log(groupDb, ownerDid, action, 'permitted', { handle })
+
+  // New groups publish their members by default: publish the owner's membership
+  // award. Best effort — the group exists either way, and the next member.update,
+  // settings.set or admin.syncMemberships publishes it.
+  try {
+    await applyMembershipChange(ctx, groupDid, { scope: [ownerDid] })
+  } catch (err) {
+    ctx.logger.warn({ err, groupDid }, 'could not publish the owner membership award')
+  }
 }

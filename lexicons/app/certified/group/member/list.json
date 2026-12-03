@@ -19,7 +19,9 @@
             "maximum": 100,
             "default": 50
           },
-          "cursor": { "type": "string" }
+          "cursor": {
+            "type": "string"
+          }
         }
       },
       "output": {
@@ -28,27 +30,58 @@
           "type": "object",
           "required": ["members"],
           "properties": {
-            "cursor": { "type": "string" },
+            "cursor": {
+              "type": "string"
+            },
             "members": {
               "type": "array",
-              "items": { "type": "ref", "ref": "#member" }
+              "items": {
+                "type": "ref",
+                "ref": "#member"
+              }
             }
           }
         }
       },
-      "errors": [{ "name": "Unauthorized" }]
+      "errors": [
+        {
+          "name": "Unauthorized"
+        }
+      ]
     },
     "member": {
       "type": "object",
-      "required": ["did", "role", "addedAt"],
+      "required": ["did", "role", "addedAt", "public"],
       "properties": {
-        "did": { "type": "string", "format": "did" },
+        "did": {
+          "type": "string",
+          "format": "did"
+        },
         "role": {
           "type": "string",
           "knownValues": ["member", "admin", "owner"]
         },
-        "addedBy": { "type": "string", "format": "did" },
-        "addedAt": { "type": "string", "format": "datetime" }
+        "addedBy": {
+          "type": "string",
+          "format": "did"
+        },
+        "addedAt": {
+          "type": "string",
+          "format": "datetime"
+        },
+        "public": {
+          "type": "boolean",
+          "description": "The member's own publish choice, applied when the group's memberVisibility is perMember."
+        },
+        "note": {
+          "type": "string",
+          "description": "The member's public role title."
+        },
+        "awardUri": {
+          "type": "string",
+          "format": "at-uri",
+          "description": "The membership award the group currently publishes for this member, if any. The member still has to accept it before apps show the membership."
+        }
       }
     }
   }

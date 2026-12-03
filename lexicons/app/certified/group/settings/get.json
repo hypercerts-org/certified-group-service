@@ -1,0 +1,47 @@
+{
+  "lexicon": 1,
+  "id": "app.certified.group.settings.get",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "Get the group's settings. Requires membership.",
+      "parameters": {
+        "type": "params",
+        "required": ["repo"],
+        "properties": {
+          "repo": {
+            "type": "string",
+            "format": "at-identifier",
+            "description": "The handle or DID of the target group."
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "ref",
+          "ref": "#settings"
+        }
+      },
+      "errors": [
+        {
+          "name": "Unauthorized"
+        },
+        {
+          "name": "Forbidden"
+        }
+      ]
+    },
+    "settings": {
+      "type": "object",
+      "required": ["memberVisibility"],
+      "properties": {
+        "memberVisibility": {
+          "type": "string",
+          "knownValues": ["public", "perMember", "private"],
+          "description": "Who the group publishes a membership badge award for. public: every member (the default). perMember: members whose public choice is set. private: no one; existing awards are withdrawn. A published membership shows in apps only once the member accepts it."
+        }
+      }
+    }
+  }
+}

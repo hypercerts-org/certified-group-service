@@ -10,6 +10,7 @@ import {
 } from '../util.js'
 import { canPerform, type Operation } from '../../rbac/permissions.js'
 import { repoScopesCover } from '../../auth/scopes.js'
+import { assertNotMembershipWrite } from '../../membership/publish.js'
 
 export default function (server: Server, ctx: AppContext) {
   const config: AuthedMethodConfig = {
@@ -57,6 +58,13 @@ export default function (server: Server, ctx: AppContext) {
         { collection: input.collection, rkey: input.rkey },
         auth.credentials,
       )
+
+      // Membership badge records are written only by the service itself.
+      await assertNotMembershipWrite(ctx, groupDb, groupDid, callerDid, operation, {
+        collection: input.collection,
+        rkey: input.rkey,
+        record: input.record,
+      })
 
       if (operation === 'createRecord') {
         const hasPutAnyPermission = canPerform(callerRole, 'putAnyRecord')

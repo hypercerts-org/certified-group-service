@@ -10,12 +10,17 @@ import {
 } from '../util.js'
 import { ForbiddenError } from '../../errors.js'
 import { ROLE_HIERARCHY, type Role } from '../../rbac/permissions.js'
+import { endMembership } from '../../membership/publish.js'
 
 export default function (server: Server, ctx: AppContext) {
   registerAuthedMethod(server, 'app.certified.group.member.remove', ctx, {
     handler: async ({ auth, input: xrpcInput }) => {
       const { callerDid } = auth.credentials
-      const { repo, memberDid } = xrpcInput?.body as { repo?: string; memberDid: string }
+      const { repo, memberDid, eraseHistory } = xrpcInput?.body as {
+        repo?: string
+        memberDid: string
+        eraseHistory?: boolean
+      }
 
       const groupDid = await resolveGroupDid(ctx, auth.credentials, repo)
       const groupDb = ctx.groupDbs.get(groupDid)
@@ -72,8 +77,14 @@ export default function (server: Server, ctx: AppContext) {
         throw new ForbiddenError('Cannot remove a member with equal or higher role')
       }
 
+      // End (or with eraseHistory, delete) the member's public membership award
+      // first and take them off the roster only once that succeeded, so a
+      // removed member never keeps an open award.
       const groupRaw = ctx.groupDbs.getRaw(groupDid)
-      ctx.memberIndex.remove(groupRaw, groupDid, memberDid)
+      await endMembership(ctx, groupDid, memberDid, {
+        erase: eraseHistory === true,
+        removeFromRoster: () => ctx.memberIndex.remove(groupRaw, groupDid, memberDid),
+      })
 
       // If the removed member was a party to a pending ownership transfer, that
       // proposal is now stale — drop it so it can't be resurrected if the DID is
@@ -82,6 +93,7 @@ export default function (server: Server, ctx: AppContext) {
 
       await ctx.audit.log(groupDb, callerDid, 'member.remove', 'permitted', {
         memberDid,
+        ...(eraseHistory === true ? { eraseHistory: true } : {}),
         ...(auth.credentials.authKind === 'apiKey'
           ? { apiKeyRef: auth.credentials.apiKeyRef }
           : {}),
