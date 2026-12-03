@@ -1,4 +1,5 @@
 import { TID } from '@atproto/common-web'
+import { XRPCError } from '@atproto/xrpc-server'
 import type { Kysely, Selectable } from 'kysely'
 import type { AppContext } from '../context.js'
 import type { GroupDatabase, MemberVisibility } from '../db/schema.js'
@@ -20,6 +21,17 @@ import { ForbiddenError } from '../errors.js'
  * choice, role title), then `reconcile`, which brings the published awards in
  * line with that intent. Reconciling is idempotent, so a failed PDS write is
  * repaired by retrying the same call.
+ *
+ * The service's guard stops members from writing these records through it,
+ * but whoever holds the group account's own credentials (its owner has the
+ * password from registration) can delete or edit them on the PDS directly.
+ * So before acting on an award or the definition, the service reads what the
+ * repo holds: a record that is gone but still wanted is written back exactly
+ * as it was, at the same URI (the same CID, so references and the member's
+ * acceptance hold again); one that is gone and no longer wanted is only
+ * forgotten; one edited outside the service is put back. Writing to a missing
+ * record would otherwise fail its whole batch, every time, and block removing
+ * that member or withdrawing anyone in the batch.
  */
 
 export const BADGE_DEFINITION = 'app.certified.badge.definition'
@@ -32,11 +44,19 @@ const BATCH_SIZE = 100
 
 type GroupDb = Kysely<GroupDatabase>
 type AwardRow = Selectable<GroupDatabase['membership_awards']>
-type AwardRecord = Record<string, unknown> & { note?: string }
+type RecordValue = Record<string, unknown>
+type AwardRecord = RecordValue & { note?: string; badge?: { uri?: string; cid?: string } }
+
+export interface Definition {
+  uri: string
+  cid: string
+  /** The record as written; null only if it was never stored. */
+  record: RecordValue | null
+}
 
 export interface GroupSettings {
   memberVisibility: MemberVisibility
-  definition: { uri: string; cid: string } | null
+  definition: Definition | null
 }
 
 /** Whether a member's award should exist under the group's visibility. */
@@ -54,7 +74,13 @@ export async function getGroupSettings(db: GroupDb): Promise<GroupSettings> {
     memberVisibility: row?.member_visibility ?? 'public',
     definition:
       row?.membership_definition_uri && row.membership_definition_cid
-        ? { uri: row.membership_definition_uri, cid: row.membership_definition_cid }
+        ? {
+            uri: row.membership_definition_uri,
+            cid: row.membership_definition_cid,
+            record: row.membership_definition_record
+              ? (JSON.parse(row.membership_definition_record) as RecordValue)
+              : null,
+          }
         : null,
   }
 }
@@ -154,11 +180,14 @@ export async function endMembership(
       .where('member_did', '=', memberDid)
       .execute()
     const now = new Date().toISOString()
-    const ops: Op[] = options.erase
-      ? awards.map((award) => ({ kind: 'delete', award }))
-      : awards
-          .filter((award) => award.ended_at === null)
-          .map((award) => ({ kind: 'end', award, record: withValidUntil(award, now) }))
+    const affected = options.erase ? awards : awards.filter((award) => award.ended_at === null)
+    const published = await publishedAwards(ctx, groupDid, affected, false)
+    const ops: Op[] = affected.map((award): Op => {
+      if (!published.has(award.uri)) return { kind: 'forget', award }
+      return options.erase
+        ? { kind: 'delete', award }
+        : { kind: 'end', award, record: withValidUntil(award, now) }
+    })
     await applyOps(ctx, groupDid, db, ops, now)
     await options.removeFromRoster()
   })
@@ -203,9 +232,13 @@ export async function reservedMembershipWrite(
 
 type Op =
   | { kind: 'create'; memberDid: string; rkey: string; record: AwardRecord }
+  /** Write back, at its own URI, an award deleted outside the service. */
+  | { kind: 'restore'; award: AwardRow; record: AwardRecord }
   | { kind: 'update'; award: AwardRow; record: AwardRecord }
   | { kind: 'end'; award: AwardRow; record: AwardRecord }
   | { kind: 'delete'; award: AwardRow }
+  /** Already gone from the repo: only drop the local row. */
+  | { kind: 'forget'; award: AwardRow }
 
 /** Bring the published awards of `scope` (or every member) in line with intent. Caller holds the lock. */
 async function reconcile(ctx: AppContext, groupDid: string, scope?: string[]): Promise<void> {
@@ -223,32 +256,49 @@ async function reconcile(ctx: AppContext, groupDid: string, scope?: string[]): P
   }
   const [members, openAwards] = await Promise.all([membersQuery.execute(), awardsQuery.execute()])
   const open = new Map(openAwards.map((a) => [a.member_did, a]))
+  const wanted = (member: (typeof members)[number]) =>
+    publishes(settings.memberVisibility, member.public === 1)
 
   const now = new Date().toISOString()
+  // What the repo really holds: the whole group's awards in one listing, or
+  // the few in scope one by one.
+  const published = await publishedAwards(ctx, groupDid, openAwards, scope === undefined)
+  const definition = members.some(wanted)
+    ? await ensureDefinition(ctx, groupDid, db, settings.definition, now)
+    : null
+
   const toCreate: typeof members = []
   const ops: Op[] = []
   for (const member of members) {
-    const want = publishes(settings.memberVisibility, member.public === 1)
+    const want = wanted(member)
     const award = open.get(member.member_did)
     open.delete(member.member_did)
     if (want && !award) {
       toCreate.push(member)
     } else if (!want && award) {
-      ops.push({ kind: 'delete', award })
-    } else if (want && award) {
-      const record = JSON.parse(award.record) as AwardRecord
-      if ((record.note ?? null) !== (member.note ?? null)) {
-        ops.push({ kind: 'update', award, record: withNote(record, member.note) })
+      ops.push(published.has(award.uri) ? { kind: 'delete', award } : { kind: 'forget', award })
+    } else if (want && award && definition) {
+      const stored = JSON.parse(award.record) as AwardRecord
+      const record = withBadge(withNote(stored, member.note), definition)
+      const current = published.get(award.uri)
+      if (!current) {
+        ops.push({ kind: 'restore', award, record })
+      } else if (!sameRecord(current, record)) {
+        // A new role title, a new definition, or an edit made outside the service.
+        ops.push({ kind: 'update', award, record })
       }
     }
   }
   // An open award for someone no longer on the roster: the membership ended.
   for (const award of open.values()) {
-    ops.push({ kind: 'end', award, record: withValidUntil(award, now) })
+    ops.push(
+      published.has(award.uri)
+        ? { kind: 'end', award, record: withValidUntil(award, now) }
+        : { kind: 'forget', award },
+    )
   }
 
-  if (toCreate.length > 0) {
-    const definition = settings.definition ?? (await createDefinition(ctx, groupDid, db, now))
+  if (toCreate.length > 0 && definition) {
     for (const member of toCreate) {
       ops.push({
         kind: 'create',
@@ -276,29 +326,156 @@ async function createDefinition(
   groupDid: string,
   db: GroupDb,
   now: string,
-): Promise<{ uri: string; cid: string }> {
+): Promise<Definition> {
+  const record: RecordValue = {
+    $type: BADGE_DEFINITION,
+    badgeType: MEMBERSHIP_BADGE_TYPE,
+    title: 'Member',
+    description: 'A member of this organization.',
+    allowedIssuers: [{ did: groupDid }],
+    createdAt: now,
+  }
   const res = await proxyToPds(ctx.pdsAgents, groupDid, (agent) =>
     agent.com.atproto.repo.createRecord({
       repo: groupDid,
       collection: BADGE_DEFINITION,
       rkey: TID.nextStr(),
-      record: {
-        $type: BADGE_DEFINITION,
-        badgeType: MEMBERSHIP_BADGE_TYPE,
-        title: 'Member',
-        description: 'A member of this organization.',
-        allowedIssuers: [{ did: groupDid }],
-        createdAt: now,
-      },
+      record,
     }),
   )
-  const definition = { uri: res.data.uri, cid: res.data.cid }
+  const definition = { uri: res.data.uri, cid: res.data.cid, record }
   await db
     .updateTable('group_settings')
-    .set({ membership_definition_uri: definition.uri, membership_definition_cid: definition.cid })
+    .set({
+      membership_definition_uri: definition.uri,
+      membership_definition_cid: definition.cid,
+      membership_definition_record: JSON.stringify(record),
+    })
     .where('id', '=', 1)
     .execute()
   return definition
+}
+
+/**
+ * The group's membership badge definition, as the repo holds it: created
+ * when there is none yet, and put back exactly as written when it was
+ * deleted or edited outside the service. Its URI and CID then stay the same,
+ * so every award's reference to it, and every acceptance, still holds.
+ */
+async function ensureDefinition(
+  ctx: AppContext,
+  groupDid: string,
+  db: GroupDb,
+  stored: Definition | null,
+  now: string,
+): Promise<Definition> {
+  if (!stored) return createDefinition(ctx, groupDid, db, now)
+  const current = await readRecord(ctx, groupDid, stored.uri)
+  if (!stored.record) {
+    // No copy to restore from: keep it while it exists, else write a new one.
+    return current ? stored : createDefinition(ctx, groupDid, db, now)
+  }
+  if (current && sameRecord(current, stored.record)) return stored
+
+  const res = await proxyToPds(ctx.pdsAgents, groupDid, (agent) =>
+    agent.com.atproto.repo.putRecord({
+      repo: groupDid,
+      collection: BADGE_DEFINITION,
+      rkey: rkeyOf(stored.uri),
+      record: stored.record!,
+    }),
+  )
+  ctx.logger.warn(
+    { groupDid, uri: stored.uri, deleted: current === null },
+    'restored a membership definition changed outside the group service',
+  )
+  if (res.data.cid === stored.cid) return stored
+  // Not expected (same content, same CID); if it happens, awards are
+  // rewritten to name the new version as they are reconciled.
+  await db
+    .updateTable('group_settings')
+    .set({ membership_definition_cid: res.data.cid })
+    .where('id', '=', 1)
+    .execute()
+  return { ...stored, cid: res.data.cid }
+}
+
+/**
+ * The awards among `rows` that the group's repo still holds, by URI, with
+ * their content. `listAll` reads every award in the repo in pages (for the
+ * whole group); otherwise each is read on its own.
+ */
+async function publishedAwards(
+  ctx: AppContext,
+  groupDid: string,
+  rows: AwardRow[],
+  listAll: boolean,
+): Promise<Map<string, RecordValue>> {
+  const found = new Map<string, RecordValue>()
+  if (rows.length === 0) return found
+  if (listAll) {
+    const wanted = new Set(rows.map((row) => row.uri))
+    let cursor: string | undefined
+    do {
+      const res = await proxyToPds(ctx.pdsAgents, groupDid, (agent) =>
+        agent.com.atproto.repo.listRecords({
+          repo: groupDid,
+          collection: BADGE_AWARD,
+          limit: 100,
+          cursor,
+        }),
+      )
+      for (const record of res.data.records) {
+        if (wanted.has(record.uri)) found.set(record.uri, record.value)
+      }
+      cursor = res.data.cursor === cursor ? undefined : res.data.cursor
+    } while (cursor)
+    return found
+  }
+  for (const row of rows) {
+    const value = await readRecord(ctx, groupDid, row.uri)
+    if (value) found.set(row.uri, value)
+  }
+  return found
+}
+
+/** A record in the group's repo, or null when there is none at `uri`. Other failures throw. */
+async function readRecord(
+  ctx: AppContext,
+  groupDid: string,
+  uri: string,
+): Promise<RecordValue | null> {
+  try {
+    const res = await proxyToPds(ctx.pdsAgents, groupDid, (agent) =>
+      agent.com.atproto.repo.getRecord({
+        repo: groupDid,
+        collection: collectionOf(uri),
+        rkey: rkeyOf(uri),
+      }),
+    )
+    return res.data.value
+  } catch (err) {
+    if (err instanceof XRPCError && err.customErrorName === 'RecordNotFound') return null
+    throw err
+  }
+}
+
+/** Whether two records hold the same content, whatever the order of their keys. */
+function sameRecord(a: unknown, b: unknown): boolean {
+  return JSON.stringify(canonical(a)) === JSON.stringify(canonical(b))
+}
+
+function canonical(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonical)
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.keys(value)
+        .sort()
+        .filter((key) => (value as RecordValue)[key] !== undefined)
+        .map((key) => [key, canonical((value as RecordValue)[key])]),
+    )
+  }
+  return value
 }
 
 /**
@@ -316,13 +493,16 @@ async function applyOps(
 ): Promise<void> {
   for (let i = 0; i < ops.length; i += BATCH_SIZE) {
     const batch = ops.slice(i, i + BATCH_SIZE)
-    try {
-      await proxyToPds(ctx.pdsAgents, groupDid, (agent) =>
-        agent.com.atproto.repo.applyWrites({ repo: groupDid, writes: batch.map(toWrite) }),
-      )
-    } catch (err) {
-      await deleteCreated(ctx, groupDid, batch)
-      throw err
+    const writes = batch.flatMap((op) => (op.kind === 'forget' ? [] : [toWrite(op)]))
+    if (writes.length > 0) {
+      try {
+        await proxyToPds(ctx.pdsAgents, groupDid, (agent) =>
+          agent.com.atproto.repo.applyWrites({ repo: groupDid, writes }),
+        )
+      } catch (err) {
+        await deleteCreated(ctx, groupDid, batch)
+        throw err
+      }
     }
     await db.transaction().execute(async (tx) => {
       for (const op of batch) {
@@ -335,7 +515,7 @@ async function applyOps(
               record: JSON.stringify(op.record),
             })
             .execute()
-        } else if (op.kind === 'delete') {
+        } else if (op.kind === 'delete' || op.kind === 'forget') {
           await tx.deleteFrom('membership_awards').where('uri', '=', op.award.uri).execute()
         } else {
           await tx
@@ -352,13 +532,20 @@ async function applyOps(
   }
 }
 
-function toWrite(op: Op) {
+function toWrite(op: Exclude<Op, { kind: 'forget' }>) {
   switch (op.kind) {
     case 'create':
       return {
         $type: 'com.atproto.repo.applyWrites#create' as const,
         collection: BADGE_AWARD,
         rkey: op.rkey,
+        value: op.record,
+      }
+    case 'restore':
+      return {
+        $type: 'com.atproto.repo.applyWrites#create' as const,
+        collection: BADGE_AWARD,
+        rkey: rkeyOf(op.award.uri),
         value: op.record,
       }
     case 'update':
@@ -407,8 +594,19 @@ function withValidUntil(award: AwardRow, now: string): AwardRecord {
   return { ...(JSON.parse(award.record) as AwardRecord), validUntil: now }
 }
 
+/** The award naming the current version of the group's definition. */
+function withBadge(record: AwardRecord, definition: Definition): AwardRecord {
+  if (record.badge?.uri === definition.uri && record.badge?.cid === definition.cid) return record
+  return { ...record, badge: { uri: definition.uri, cid: definition.cid } }
+}
+
 function rkeyOf(uri: string): string {
   return uri.slice(uri.lastIndexOf('/') + 1)
+}
+
+/** The collection of an `at://did/collection/rkey` URI. */
+function collectionOf(uri: string): string {
+  return uri.split('/')[3] ?? ''
 }
 
 /**

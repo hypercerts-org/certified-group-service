@@ -165,6 +165,11 @@ takes the member off the roster, so a crash between the two leaves a member with
 an ended award (harmless; the next sync leaves it alone) rather than a
 non-member with an open one.
 
+Neither the lock nor the table is the last word on what the repo holds: the
+group account's own credentials can change it directly. So the publisher reads
+the affected records from the PDS before it writes, and restores, rewrites or
+forgets them to match the group's intent.
+
 **If this ever moves to an asynchronous driver** (e.g. `node:sqlite` worker
 threads, libsql, or a connection pool with genuine parallelism), every such
 flow must be re-audited: statements could then interleave mid-transaction, and

@@ -543,6 +543,154 @@ describe('public membership', () => {
     })
   })
 
+  // Someone with the group account's own credentials (its owner has its
+  // password from registration) can write to its repo on the PDS directly,
+  // past the service and its guard. The service must cope with what it finds.
+  describe('records changed outside the service', () => {
+    const removeFromPds = (uri: string) => repo.records.delete(uri)
+    const definitionUri = () => repo.inCollection(DEFINITION)[0][0]
+
+    it("restores a deleted award, unchanged, so the member's acceptance counts again", async () => {
+      await as(ADMIN).add({ memberDid: ALICE, note: 'Programme lead' })
+      const before = awardFor(ALICE)!
+      removeFromPds(before.uri)
+
+      const res = await as(ADMIN).update({ memberDid: ALICE })
+
+      expect(res.status).toBe(200)
+      // Same URI and content: the same CID, which the acceptance names.
+      expect(awardFor(ALICE)).toEqual(before)
+      expect(awards()).toHaveLength(1)
+      expect(res.body.awardUri).toBe(before.uri)
+    })
+
+    it('removes a member whose award was deleted', async () => {
+      await as(ADMIN).add({ memberDid: ALICE })
+      removeFromPds(awardFor(ALICE)!.uri)
+
+      const res = await as(ADMIN).remove({ memberDid: ALICE })
+
+      expect(res.status).toBe(200)
+      expect(await onRoster(ALICE)).toBe(false)
+      expect(await awardRows()).toEqual([])
+      expect(awards()).toEqual([])
+    })
+
+    it('removes a member erasing history when some of their awards were deleted', async () => {
+      await as(ADMIN).add({ memberDid: ALICE })
+      await as(ADMIN).remove({ memberDid: ALICE })
+      await as(ADMIN).add({ memberDid: ALICE })
+      const [ended] = awards().filter((a) => a.validUntil)
+      removeFromPds(ended.uri)
+
+      const res = await as(ADMIN).remove({ memberDid: ALICE, eraseHistory: true })
+
+      expect(res.status).toBe(200)
+      expect(await onRoster(ALICE)).toBe(false)
+      expect(awards()).toEqual([])
+      expect(await awardRows()).toEqual([])
+    })
+
+    it('withdraws everyone when the group goes private, though one award was deleted', async () => {
+      await as(ADMIN).add({ memberDid: ALICE })
+      await as(ADMIN).add({ memberDid: BOB })
+      removeFromPds(awardFor(ALICE)!.uri)
+
+      const res = await as(ADMIN).setVisibility('private')
+
+      expect(res.status).toBe(200)
+      expect(awards()).toEqual([])
+      expect(await awardRows()).toEqual([])
+    })
+
+    it('stops listing a member whose deleted award is no longer wanted', async () => {
+      await as(ADMIN).setVisibility('perMember')
+      await as(ADMIN).add({ memberDid: ALICE })
+      removeFromPds(awardFor(ALICE)!.uri)
+
+      const res = await as(ADMIN).update({ memberDid: ALICE, public: false })
+
+      expect(res.status).toBe(200)
+      expect(res.body.awardUri).toBeUndefined()
+      expect(awardFor(ALICE)).toBeUndefined()
+      expect((await awardRows()).filter((row) => row.member_did === ALICE)).toEqual([])
+    })
+
+    it('puts back an award someone edited', async () => {
+      await as(ADMIN).add({ memberDid: ALICE, note: 'Programme lead' })
+      const before = awardFor(ALICE)!
+      repo.records.set(before.uri, {
+        ...repo.records.get(before.uri),
+        subject: { $type: 'app.certified.defs#did', did: BOB },
+        note: 'Founder',
+      })
+
+      const res = await as(ADMIN).admin({ repo: GROUP })
+
+      expect(res.status).toBe(200)
+      expect(res.body.groups).toEqual([{ did: GROUP, ok: true }])
+      expect(awardFor(ALICE)).toEqual(before)
+      expect(awardFor(BOB)).toBeUndefined()
+    })
+
+    it('finds deleted awards across the whole group when syncing', async () => {
+      for (const did of [ALICE, BOB, MEMBER]) await as(ADMIN).add({ memberDid: did })
+      const before = awards()
+      for (const award of before) removeFromPds(award.uri)
+
+      const res = await as(ADMIN).admin({ repo: GROUP })
+
+      expect(res.body.groups).toEqual([{ did: GROUP, ok: true }])
+      // The three are back as they were (the seeded owner and admin get theirs too).
+      for (const award of before) expect(awardFor(award.subject.did)).toEqual(award)
+      expect(awards()).toHaveLength(5)
+      // One listing of the group's awards, not a read per award.
+      expect(
+        repo.calls.filter(
+          (c) =>
+            c.method === 'getRecord' &&
+            c.input &&
+            (c.input as { collection: string }).collection === AWARD,
+        ),
+      ).toEqual([])
+    })
+
+    it('restores a deleted membership definition, unchanged, so every award still refers to it', async () => {
+      await as(ADMIN).add({ memberDid: ALICE })
+      const uri = definitionUri()
+      const definition = repo.records.get(uri)
+      removeFromPds(uri)
+
+      const res = await as(ADMIN).admin({ repo: GROUP })
+
+      expect(res.body.groups).toEqual([{ did: GROUP, ok: true }])
+      expect(repo.inCollection(DEFINITION)).toEqual([[uri, definition]])
+    })
+
+    it('puts back an edited membership definition', async () => {
+      await as(ADMIN).add({ memberDid: ALICE })
+      const uri = definitionUri()
+      const definition = repo.records.get(uri)
+      repo.records.set(uri, { ...definition, allowedIssuers: [{ did: 'did:plc:mallory' }] })
+
+      await as(ADMIN).add({ memberDid: BOB })
+
+      expect(repo.records.get(uri)).toEqual(definition)
+    })
+
+    it('fails without writing when the PDS cannot say whether an award exists', async () => {
+      await as(ADMIN).add({ memberDid: ALICE })
+      const before = new Map(repo.records)
+      repo.failOn('getRecord')
+
+      const res = await as(ADMIN).remove({ memberDid: ALICE })
+
+      expect(res.status).toBe(502)
+      expect(await onRoster(ALICE)).toBe(true)
+      expect(repo.records).toEqual(before)
+    })
+  })
+
   describe('group creation', () => {
     it('publishes the owner’s membership, and still creates the group if that fails', async () => {
       const fresh = await createTestContext({ pdsAgents: repo.pdsAgents as any })

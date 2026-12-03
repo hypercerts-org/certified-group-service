@@ -81,6 +81,16 @@ export async function createTestContext(overrides?: Partial<AppContext>): Promis
                 },
               }),
               deleteRecord: async () => ({ data: {} }),
+              // Records read back always exist here (empty); tests that need a
+              // faithful repo use fakeRepo().
+              getRecord: async (input: { collection: string; rkey: string }) => ({
+                data: {
+                  uri: `at://did:plc:testgroup/${input.collection}/${input.rkey}`,
+                  cid: 'bafytest',
+                  value: {},
+                },
+              }),
+              listRecords: async () => ({ data: { records: [] } }),
               putRecord: async (_input: unknown) => ({
                 data: {
                   uri: 'at://did:plc:testgroup/app.bsky.feed.post/abc123',

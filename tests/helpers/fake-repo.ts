@@ -12,6 +12,11 @@ type Write = {
  * An in-memory stand-in for groups' PDSes, keyed by record URI, for tests that
  * need to see what the service wrote. `failOn` makes a PDS method throw a 500;
  * with `land: true` the write is applied first, as when a response is lost.
+ * Like the real PDS, `applyWrites` fails the whole batch with a 500 when a
+ * create meets an existing record or an update or delete a missing one (the
+ * repo's tree throws), and `getRecord` answers a missing record with a 400
+ * `RecordNotFound`. Tests change `records` directly to act as someone writing
+ * to the PDS with the group's own credentials, bypassing the service.
  */
 export function fakeRepo() {
   const records = new Map<string, RecordValue>()
@@ -68,6 +73,41 @@ export function fakeRepo() {
               records.delete(`at://${input.repo}/${input.collection}/${input.rkey}`)
               return { data: {} }
             }),
+          getRecord: async (input: { repo: string; collection: string; rkey: string }) =>
+            run('getRecord', groupDid, input, () => {
+              const uri = `at://${input.repo}/${input.collection}/${input.rkey}`
+              const value = records.get(uri)
+              if (!value) {
+                throw new XRPCError(
+                  ResponseType.InvalidRequest,
+                  'RecordNotFound',
+                  `Could not locate record: ${uri}`,
+                )
+              }
+              return { data: { uri, cid: `cid-${uri}`, value } }
+            }),
+          listRecords: async (input: {
+            repo: string
+            collection: string
+            limit?: number
+            cursor?: string
+          }) =>
+            run('listRecords', groupDid, input, () => {
+              const prefix = `at://${input.repo}/${input.collection}/`
+              const all = [...records]
+                .filter(([uri]) => uri.startsWith(prefix))
+                .sort(([a], [b]) => a.localeCompare(b))
+              const start = input.cursor ? all.findIndex(([uri]) => uri > input.cursor!) : 0
+              const page = start < 0 ? [] : all.slice(start, start + (input.limit ?? 50))
+              const last = page.at(-1)
+              const more = last !== undefined && last !== all.at(-1)
+              return {
+                data: {
+                  records: page.map(([uri, value]) => ({ uri, cid: `cid-${uri}`, value })),
+                  ...(more ? { cursor: last[0] } : {}),
+                },
+              }
+            }),
           applyWrites: async (input: { repo: string; writes: Write[] }) =>
             run('applyWrites', groupDid, input, () => {
               // Atomic, like the PDS: check everything first, then apply.
@@ -76,9 +116,11 @@ export function fakeRepo() {
                 const exists = records.has(uri)
                 if (w.$type.endsWith('#create') ? exists : !exists) {
                   throw new XRPCError(
-                    ResponseType.InvalidRequest,
-                    `bad write ${uri}`,
-                    'InvalidRequest',
+                    ResponseType.InternalServerError,
+                    'InternalServerError',
+                    exists
+                      ? `There is already a value at key: ${uri}`
+                      : `Could not find a record with key: ${uri}`,
                   )
                 }
               }

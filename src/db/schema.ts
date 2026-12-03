@@ -95,6 +95,7 @@ interface GroupSettingsTable {
   member_visibility: Generated<MemberVisibility>
   membership_definition_uri: string | null
   membership_definition_cid: string | null
+  membership_definition_record: string | null
 }
 
 interface MembershipAwardsTable {
