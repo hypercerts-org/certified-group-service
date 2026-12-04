@@ -26,12 +26,14 @@ import { ForbiddenError } from '../errors.js'
  * but whoever holds the group account's own credentials (its owner has the
  * password from registration) can delete or edit them on the PDS directly.
  * So before acting on an award or the definition, the service reads what the
- * repo holds: a record that is gone but still wanted is written back exactly
- * as it was, at the same URI (the same CID, so references and the member's
- * acceptance hold again); one that is gone and no longer wanted is only
- * forgotten; one edited outside the service is put back. Writing to a missing
- * record would otherwise fail its whole batch, every time, and block removing
- * that member or withdrawing anyone in the batch.
+ * repo holds. Writing to a missing record would otherwise fail its whole
+ * batch, every time, and block removing that member or withdrawing anyone in
+ * the batch. A deleted award is taken as the group's decision only where the
+ * group decides per member (`perMember`): the member is then no longer listed
+ * (`public` false). Where the group lists every member, the setting wins and
+ * the award is written back exactly as it was, at the same URI (the same CID,
+ * so the member's acceptance holds again). The definition, and any record
+ * edited outside the service, are always put back.
  */
 
 export const BADGE_DEFINITION = 'app.certified.badge.definition'
@@ -137,8 +139,10 @@ export async function memberPublicStates(
 /**
  * Run `change` (a local intent update) and then publish, update or withdraw
  * the awards of the members in `scope` (every member when omitted), all under
- * the group's membership lock. When either step fails, `undo` (if given) runs
- * before the error is rethrown.
+ * the group's membership lock. Awards deleted outside the service are taken
+ * in first (`absorbDeletions`), so the change, the newer intent, applies on
+ * top of them. When the change or the publishing fails, `undo` (if given)
+ * runs before the error is rethrown.
  */
 export async function applyMembershipChange(
   ctx: AppContext,
@@ -150,14 +154,61 @@ export async function applyMembershipChange(
   },
 ): Promise<void> {
   await ctx.membershipLock.run(groupDid, async () => {
+    const nobody = options.scope?.length === 0
+    const published = nobody ? null : await absorbDeletions(ctx, groupDid, options.scope)
     try {
       await options.change?.()
-      await reconcile(ctx, groupDid, options.scope)
+      if (published) await reconcile(ctx, groupDid, options.scope, published)
     } catch (err) {
       if (options.undo) await options.undo()
       throw err
     }
   })
+}
+
+/** The open awards of `scope` (every member's when omitted), from the local table. */
+function openAwardRows(db: GroupDb, scope?: string[]) {
+  let query = db.selectFrom('membership_awards').selectAll().where('ended_at', 'is', null)
+  if (scope) query = query.where('member_did', 'in', scope)
+  return query.execute()
+}
+
+/**
+ * Read which of the open awards in `scope` the group's repo still holds and,
+ * where the group decides per member, take a deleted one as that decision:
+ * the member is no longer listed. Returns what the repo holds, for
+ * `reconcile`; under `public` it writes deleted awards back, and under
+ * `private` none are wanted anyway.
+ */
+async function absorbDeletions(
+  ctx: AppContext,
+  groupDid: string,
+  scope?: string[],
+): Promise<Map<string, RecordValue>> {
+  const db = ctx.groupDbs.get(groupDid)
+  const [settings, openAwards] = await Promise.all([getGroupSettings(db), openAwardRows(db, scope)])
+  const published = await publishedAwards(ctx, groupDid, openAwards, scope === undefined)
+  if (settings.memberVisibility !== 'perMember') return published
+
+  const deleted = openAwards.filter((award) => !published.has(award.uri))
+  for (const award of deleted) {
+    await db.transaction().execute(async (tx) => {
+      await tx
+        .updateTable('group_members')
+        .set({ public: 0 })
+        .where('member_did', '=', award.member_did)
+        .execute()
+      await tx.deleteFrom('membership_awards').where('uri', '=', award.uri).execute()
+    })
+    // The group's own account deleted it, past this service.
+    await ctx.audit.log(db, groupDid, 'member.update', 'permitted', {
+      memberDid: award.member_did,
+      public: false,
+      rkey: rkeyOf(award.uri),
+      reason: 'Membership award deleted outside the group service',
+    })
+  }
+  return published
 }
 
 /**
@@ -241,28 +292,30 @@ type Op =
   | { kind: 'forget'; award: AwardRow }
 
 /** Bring the published awards of `scope` (or every member) in line with intent. Caller holds the lock. */
-async function reconcile(ctx: AppContext, groupDid: string, scope?: string[]): Promise<void> {
-  if (scope && scope.length === 0) return
+async function reconcile(
+  ctx: AppContext,
+  groupDid: string,
+  scope: string[] | undefined,
+  published: Map<string, RecordValue>,
+): Promise<void> {
   const db = ctx.groupDbs.get(groupDid)
   const settings = await getGroupSettings(db)
 
   let membersQuery = db
     .selectFrom('group_members')
     .select(['member_did', 'added_at', 'public', 'note'])
-  let awardsQuery = db.selectFrom('membership_awards').selectAll().where('ended_at', 'is', null)
-  if (scope) {
-    membersQuery = membersQuery.where('member_did', 'in', scope)
-    awardsQuery = awardsQuery.where('member_did', 'in', scope)
-  }
-  const [members, openAwards] = await Promise.all([membersQuery.execute(), awardsQuery.execute()])
+  if (scope) membersQuery = membersQuery.where('member_did', 'in', scope)
+  const [members, openAwards] = await Promise.all([
+    membersQuery.execute(),
+    openAwardRows(db, scope),
+  ])
   const open = new Map(openAwards.map((a) => [a.member_did, a]))
   const wanted = (member: (typeof members)[number]) =>
     publishes(settings.memberVisibility, member.public === 1)
 
+  // `published` is what the repo held for these awards just before the
+  // change (absorbDeletions); the change itself writes nothing to the repo.
   const now = new Date().toISOString()
-  // What the repo really holds: the whole group's awards in one listing, or
-  // the few in scope one by one.
-  const published = await publishedAwards(ctx, groupDid, openAwards, scope === undefined)
   const definition = members.some(wanted)
     ? await ensureDefinition(ctx, groupDid, db, settings.definition, now)
     : null

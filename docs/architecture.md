@@ -167,8 +167,9 @@ non-member with an open one.
 
 Neither the lock nor the table is the last word on what the repo holds: the
 group account's own credentials can change it directly. So the publisher reads
-the affected records from the PDS before it writes, and restores, rewrites or
-forgets them to match the group's intent.
+the affected records from the PDS before it writes. Deletions are taken in
+before the change is applied (as the group's choice under `perMember`), then
+records are restored, rewritten or forgotten to match the group's intent.
 
 **If this ever moves to an asynchronous driver** (e.g. `node:sqlite` worker
 threads, libsql, or a connection pool with genuine parallelism), every such

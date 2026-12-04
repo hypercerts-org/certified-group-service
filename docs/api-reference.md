@@ -495,7 +495,13 @@ An award is public as soon as it is written, before the member accepts it: anyon
 
 Every change is saved first and then published. If the write to the group's PDS fails, `member.add` and `member.remove` change nothing and return `502`; `member.update` and `settings.set` keep the saved change and return `502`, and repeating the call publishes it. [`admin.syncMemberships`](#post-xrpcappcertifiedgroupadminsyncmemberships) publishes awards for groups and members that existed before public membership.
 
-The group's settings and roster in this service decide what is published, not the records themselves. Whoever holds the group account's own credentials can still delete or edit the definition or an award on the PDS directly, past this service. The service reads what the repo holds before it writes, whenever it next works on that member (`member.add`, `member.update`, `member.remove`) or on the whole group (`settings.set`, `admin.syncMemberships`). A record still wanted is written back exactly as the service wrote it, at the same URI. Its CID is then unchanged, so awards still refer to the definition and the member's acceptance counts again. A record no longer wanted is only forgotten. To stop publishing a membership, change the setting; deleting the record by hand is undone at the next sync.
+The group's settings and roster in this service decide what is published, not the records themselves. Whoever holds the group account's own credentials can still delete or edit the definition or an award on the PDS directly, past this service. The service reads what the repo holds before it writes, whenever it next works on that member (`member.add`, `member.update`, `member.remove`) or on the whole group (`settings.set`, `admin.syncMemberships`). What a deleted award means depends on the setting:
+
+- `public`: the setting wins. The award is written back exactly as the service wrote it, at the same URI. Its CID is then unchanged, so the member's acceptance counts again.
+- `perMember`: the deletion is the group's decision. The member's `public` choice becomes `false` (with an audit entry, actor the group's DID), and the award is not written back. Listing them again (`member.update` with `public: true`) publishes a new award, which they accept anew.
+- `private`, or a member who has left: the service only forgets the record.
+
+The definition, and any record edited rather than deleted, are always put back as the service wrote them.
 
 ### `POST /xrpc/app.certified.group.member.add`
 

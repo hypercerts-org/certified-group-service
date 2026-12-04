@@ -550,7 +550,7 @@ describe('public membership', () => {
     const removeFromPds = (uri: string) => repo.records.delete(uri)
     const definitionUri = () => repo.inCollection(DEFINITION)[0][0]
 
-    it("restores a deleted award, unchanged, so the member's acceptance counts again", async () => {
+    it('restores a deleted award, unchanged, when the group lists everyone', async () => {
       await as(ADMIN).add({ memberDid: ALICE, note: 'Programme lead' })
       const before = awardFor(ALICE)!
       removeFromPds(before.uri)
@@ -562,6 +562,73 @@ describe('public membership', () => {
       expect(awardFor(ALICE)).toEqual(before)
       expect(awards()).toHaveLength(1)
       expect(res.body.awardUri).toBe(before.uri)
+    })
+
+    describe('where the group decides per member, a deleted award is that decision', () => {
+      beforeEach(async () => {
+        await as(ADMIN).setVisibility('perMember')
+        await as(ADMIN).add({ memberDid: ALICE })
+        await as(ADMIN).add({ memberDid: BOB })
+      })
+
+      it('stops listing the member, without writing the award back', async () => {
+        const deleted = awardFor(ALICE)!.uri
+        removeFromPds(deleted)
+
+        const res = await as(ADMIN).update({ memberDid: ALICE })
+
+        expect(res.status).toBe(200)
+        expect(res.body.public).toBe(false)
+        expect(res.body.awardUri).toBeUndefined()
+        expect(awardFor(ALICE)).toBeUndefined()
+        expect(awardFor(BOB)).toBeDefined()
+        const entry = await groupDb
+          .selectFrom('group_audit_log')
+          .selectAll()
+          .where('action', '=', 'member.update')
+          .where('actor_did', '=', GROUP)
+          .executeTakeFirst()
+        expect(JSON.parse(entry!.detail!)).toMatchObject({
+          memberDid: ALICE,
+          public: false,
+          rkey: deleted.split('/').pop(),
+        })
+      })
+
+      it('lets a later request list the member again, with a new award', async () => {
+        const deleted = awardFor(ALICE)!.uri
+        removeFromPds(deleted)
+
+        const res = await as(ADMIN).update({ memberDid: ALICE, public: true })
+
+        expect(res.status).toBe(200)
+        expect(res.body.public).toBe(true)
+        expect(awardFor(ALICE)).toBeDefined()
+        expect(awardFor(ALICE)!.uri).not.toBe(deleted)
+      })
+
+      it('finds the deletion when the whole group is synced', async () => {
+        removeFromPds(awardFor(ALICE)!.uri)
+
+        await as(ADMIN).admin({ repo: GROUP })
+
+        const members = (await as(ADMIN).list()).body.members as Array<{
+          did: string
+          public: boolean
+        }>
+        expect(members.find((m) => m.did === ALICE)?.public).toBe(false)
+        expect(members.find((m) => m.did === BOB)?.public).toBe(true)
+        expect(awardFor(ALICE)).toBeUndefined()
+      })
+
+      it('lists the member again when the group goes on to list everyone', async () => {
+        removeFromPds(awardFor(ALICE)!.uri)
+
+        await as(ADMIN).setVisibility('public')
+
+        expect(awardFor(ALICE)).toBeDefined()
+        expect(awardFor(BOB)).toBeDefined()
+      })
     })
 
     it('removes a member whose award was deleted', async () => {
