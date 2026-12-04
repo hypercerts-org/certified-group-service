@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "procedure",
-      "description": "Add a member to the group. Requires admin or owner role.",
+      "description": "Add a member to the group. Requires admin or owner role. When the group's memberVisibility makes the membership public, the group service also publishes a membership badge award for it in the group's repo; if that write fails, the member is not added.",
       "input": {
         "encoding": "application/json",
         "schema": {
@@ -16,10 +16,22 @@
               "format": "at-identifier",
               "description": "The handle or DID of the target group. Optional during the #27 deprecation window: omit it and the group is taken from the (deprecated) JWT aud claim instead."
             },
-            "memberDid": { "type": "string", "format": "did" },
+            "memberDid": {
+              "type": "string",
+              "format": "did"
+            },
             "role": {
               "type": "string",
               "knownValues": ["member", "admin"]
+            },
+            "public": {
+              "type": "boolean",
+              "description": "Whether to publish this membership when the group's memberVisibility is perMember. Defaults to true. Stored either way, so it applies if the group switches to perMember later."
+            },
+            "note": {
+              "type": "string",
+              "maxLength": 500,
+              "description": "The member's role in the group as public display text (e.g. 'Programme lead'), published as the membership award's note. Not a permission: the group service's role decides what the member can do."
             }
           }
         }
@@ -30,17 +42,48 @@
           "type": "object",
           "required": ["memberDid", "role", "addedBy", "addedAt"],
           "properties": {
-            "memberDid": { "type": "string", "format": "did" },
-            "role": { "type": "string", "knownValues": ["member", "admin"] },
-            "addedBy": { "type": "string", "format": "did" },
-            "addedAt": { "type": "string", "format": "datetime" }
+            "memberDid": {
+              "type": "string",
+              "format": "did"
+            },
+            "role": {
+              "type": "string",
+              "knownValues": ["member", "admin"]
+            },
+            "addedBy": {
+              "type": "string",
+              "format": "did"
+            },
+            "addedAt": {
+              "type": "string",
+              "format": "datetime"
+            },
+            "public": {
+              "type": "boolean",
+              "description": "The member's own publish choice, applied when the group's memberVisibility is perMember. Always present from services that support public membership; treat a missing value as true."
+            },
+            "note": {
+              "type": "string",
+              "description": "The member's public role title."
+            },
+            "awardUri": {
+              "type": "string",
+              "format": "at-uri",
+              "description": "The membership award the group currently publishes for this member, if any. The member still has to accept it before apps show the membership."
+            }
           }
         }
       },
       "errors": [
-        { "name": "Unauthorized" },
-        { "name": "Forbidden" },
-        { "name": "MemberAlreadyExists" }
+        {
+          "name": "Unauthorized"
+        },
+        {
+          "name": "Forbidden"
+        },
+        {
+          "name": "MemberAlreadyExists"
+        }
       ]
     }
   }

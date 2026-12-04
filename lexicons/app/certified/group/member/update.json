@@ -1,0 +1,55 @@
+{
+  "lexicon": 1,
+  "id": "app.certified.group.member.update",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Change how a member appears publicly: their publish choice and their role title. Requires admin or owner role; an admin can update themselves and members with a lower role. The group service publishes, rewrites or withdraws the member's membership award to match. Rewriting an award (a changed role title) needs the member to accept it again. The change is saved even if publishing fails; repeat the call to retry.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["repo", "memberDid"],
+          "properties": {
+            "repo": {
+              "type": "string",
+              "format": "at-identifier",
+              "description": "The handle or DID of the target group."
+            },
+            "memberDid": {
+              "type": "string",
+              "format": "did"
+            },
+            "public": {
+              "type": "boolean",
+              "description": "Whether to publish this membership when the group's memberVisibility is perMember. Omit to keep the current choice."
+            },
+            "note": {
+              "type": "string",
+              "maxLength": 500,
+              "description": "The member's role in the group as public display text (e.g. 'Programme lead'), published as the membership award's note. An empty string clears it; omit to keep the current one."
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "ref",
+          "ref": "app.certified.group.member.list#member"
+        }
+      },
+      "errors": [
+        {
+          "name": "Unauthorized"
+        },
+        {
+          "name": "Forbidden"
+        },
+        {
+          "name": "MemberNotFound"
+        }
+      ]
+    }
+  }
+}

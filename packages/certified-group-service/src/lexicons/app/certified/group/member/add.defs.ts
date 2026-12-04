@@ -14,17 +14,17 @@ export const $params = /*#__PURE__*/ l.params();
 
 export type $Params = l.InferOutput<typeof $params>;
 
-export const $input = /*#__PURE__*/ l.jsonPayload({"repo":/*#__PURE__*/ l.optional(/*#__PURE__*/ l.string({"format":"at-identifier"})),"memberDid":/*#__PURE__*/ l.string({"format":"did"}),"role":/*#__PURE__*/ l.string<{"knownValues":["member","admin"]}>()});
+export const $input = /*#__PURE__*/ l.jsonPayload({"repo":/*#__PURE__*/ l.optional(/*#__PURE__*/ l.string({"format":"at-identifier"})),"memberDid":/*#__PURE__*/ l.string({"format":"did"}),"role":/*#__PURE__*/ l.string<{"knownValues":["member","admin"]}>(),"public":/*#__PURE__*/ l.optional(/*#__PURE__*/ l.boolean()),"note":/*#__PURE__*/ l.optional(/*#__PURE__*/ l.string({"maxLength":500}))});
 
 export type $Input<B = l.BinaryData> = l.InferPayload<typeof $input, B>;
 export type $InputBody<B = l.BinaryData> = l.InferPayloadBody<typeof $input, B>;
 
-export const $output = /*#__PURE__*/ l.jsonPayload({"memberDid":/*#__PURE__*/ l.string({"format":"did"}),"role":/*#__PURE__*/ l.string<{"knownValues":["member","admin"]}>(),"addedBy":/*#__PURE__*/ l.string({"format":"did"}),"addedAt":/*#__PURE__*/ l.string({"format":"datetime"})});
+export const $output = /*#__PURE__*/ l.jsonPayload({"memberDid":/*#__PURE__*/ l.string({"format":"did"}),"role":/*#__PURE__*/ l.string<{"knownValues":["member","admin"]}>(),"addedBy":/*#__PURE__*/ l.string({"format":"did"}),"addedAt":/*#__PURE__*/ l.string({"format":"datetime"}),"public":/*#__PURE__*/ l.optional(/*#__PURE__*/ l.boolean()),"note":/*#__PURE__*/ l.optional(/*#__PURE__*/ l.string()),"awardUri":/*#__PURE__*/ l.optional(/*#__PURE__*/ l.string({"format":"at-uri"}))});
 
 export type $Output<B = l.BinaryData> = l.InferPayload<typeof $output, B>;
 export type $OutputBody<B = l.BinaryData> = l.InferPayloadBody<typeof $output, B>;
 
-/** Add a member to the group. Requires admin or owner role. */
+/** Add a member to the group. Requires admin or owner role. When the group's memberVisibility makes the membership public, the group service also publishes a membership badge award for it in the group's repo; if that write fails, the member is not added. */
 const main = /*#__PURE__*/ l.procedure($nsid, $params, $input, $output, ["Unauthorized","Forbidden","MemberAlreadyExists"]);
 
 export { main };

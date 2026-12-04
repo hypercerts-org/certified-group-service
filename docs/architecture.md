@@ -154,6 +154,23 @@ boundary survive a restart: where two writes must not come apart across a crash,
 order them so the harmless half is the one that can be left behind — as
 `admin.setOwner` does by clearing the pending proposal before it transfers.
 
+Public membership has its own per-group boundary, `ctx.membershipLock`
+(`src/membership/publish.ts`). Each change saves its intent (roster, visibility,
+a member's publish choice or role title) and then reconciles the group's
+published membership awards against it, both under the lock, so two changes
+never publish two awards for one member. The reconcile writes to the group's
+PDS while holding the lock — a slow PDS stalls only that group's membership
+changes. `member.remove` ends or erases the award under the lock before it
+takes the member off the roster, so a crash between the two leaves a member with
+an ended award (harmless; the next sync leaves it alone) rather than a
+non-member with an open one.
+
+Neither the lock nor the table is the last word on what the repo holds: the
+group account's own credentials can change it directly. So the publisher reads
+the affected records from the PDS before it writes. Deletions are taken in
+before the change is applied (as the group's choice under `perMember`), then
+records are restored, rewritten or forgotten to match the group's intent.
+
 **If this ever moves to an asynchronous driver** (e.g. `node:sqlite` worker
 threads, libsql, or a connection pool with genuine parallelism), every such
 flow must be re-audited: statements could then interleave mid-transaction, and
@@ -204,12 +221,14 @@ Each group gets its own SQLite database, named by the SHA-256 hash of the group 
 
 #### `group_members`
 
-| Column       | Type      | Description                             |
-| ------------ | --------- | --------------------------------------- |
-| `member_did` | TEXT (PK) | Member's DID                            |
-| `role`       | TEXT      | `member`, `admin`, or `owner`           |
-| `added_by`   | TEXT      | DID of the member who added this person |
-| `added_at`   | TEXT      | ISO timestamp                           |
+| Column       | Type      | Description                                                                 |
+| ------------ | --------- | --------------------------------------------------------------------------- |
+| `member_did` | TEXT (PK) | Member's DID                                                                |
+| `role`       | TEXT      | `member`, `admin`, or `owner`                                               |
+| `added_by`   | TEXT      | DID of the member who added this person                                     |
+| `added_at`   | TEXT      | ISO timestamp                                                               |
+| `public`     | INTEGER   | 1 when the member's membership is published in `perMember` mode (default 1) |
+| `note`       | TEXT      | The member's public role title (the membership award's `note`)              |
 
 Composite index on `(added_at, member_did)` for efficient paginated listing.
 
@@ -265,6 +284,27 @@ A single-row table holding the current pending ownership proposal. Expiry is laz
 | `recipient_did` | DID of the proposed new owner              |
 | `created_at`    | Proposal creation timestamp                |
 | `expires_at`    | Proposal expiry timestamp                  |
+
+#### `group_settings`
+
+Single row (`id = 1`).
+
+| Column                      | Description                                                                 |
+| --------------------------- | --------------------------------------------------------------------------- |
+| `member_visibility`         | `public` (default), `perMember` or `private`: who gets a membership award   |
+| `membership_definition_uri` | The group's `membership` badge definition, once the service has written one |
+| `membership_definition_cid` | Its CID, for the awards' strong reference                                   |
+
+#### `membership_awards`
+
+Every membership award the service published in the group's repo.
+
+| Column       | Description                                                        |
+| ------------ | ------------------------------------------------------------------ |
+| `uri` (PK)   | The award's AT-URI                                                 |
+| `member_did` | The member it names                                                |
+| `record`     | The award as last written (JSON), so it can be rewritten           |
+| `ended_at`   | When the service ended it (`validUntil`); null while it is current |
 
 ## PDS proxy layer
 

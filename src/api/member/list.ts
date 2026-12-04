@@ -9,6 +9,7 @@ import {
   decodeCursor,
   sqliteToIso,
 } from '../util.js'
+import { memberPublicStates } from '../../membership/publish.js'
 
 export default function (server: Server, ctx: AppContext) {
   registerAuthedMethod(server, 'app.certified.group.member.list', ctx, {
@@ -59,6 +60,11 @@ export default function (server: Server, ctx: AppContext) {
         nextCursor = encodeCursor(`${last.added_at}::${last.member_did}`)
       }
 
+      const states = await memberPublicStates(
+        groupDb,
+        members.map((m) => m.member_did),
+      )
+
       return jsonResponse({
         cursor: nextCursor,
         members: members.map((m) => ({
@@ -66,6 +72,8 @@ export default function (server: Server, ctx: AppContext) {
           role: m.role,
           addedBy: m.added_by,
           addedAt: sqliteToIso(m.added_at),
+          public: true,
+          ...states.get(m.member_did),
         })),
       })
     },

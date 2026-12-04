@@ -454,14 +454,14 @@ The target group is named by the `repo` field. `member.list` is a query, so
 const {
   data: { members, cursor },
 } = await groupAgent.call('app.certified.group.member.list', { repo: groupDid, limit: 50 })
-// members: [{ did, role, addedBy, addedAt }, ...]
+// members: [{ did, role, addedBy, addedAt, public, note?, awardUri? }, ...]
 
 // Add a member (requires admin)
-// Returns: { memberDid, role, addedBy, addedAt }
+// Returns: { memberDid, role, addedBy, addedAt, public, note?, awardUri? }
 await groupAgent.call(
   'app.certified.group.member.add',
   {},
-  { repo: groupDid, memberDid: 'did:plc:newmember', role: 'member' },
+  { repo: groupDid, memberDid: 'did:plc:newmember', role: 'member', note: 'Programme lead' },
   { encoding: 'application/json' },
 )
 
@@ -481,6 +481,66 @@ await groupAgent.call(
   { repo: groupDid, memberDid: 'did:plc:trustedmember', role: 'admin' },
   { encoding: 'application/json' },
 )
+```
+
+## Public membership
+
+A group's roster is private, but a group can list its members publicly so apps can show which organizations a person belongs to. CGS does the group's half: it publishes an `app.certified.badge.award` of the group's own `membership` badge for each member the group lists. The member does their half by accepting it with an `app.certified.badge.response` in their own repo. Apps show a membership only when both exist. See [Public membership](./api-reference.md#public-membership) for the record shapes and failure behaviour.
+
+**Who the group lists** is the group setting `memberVisibility`: `public` (every member; the default), `perMember` (members whose `public` flag is set), or `private` (no one).
+
+```typescript
+// Read (any member) and change (admin) the setting
+const {
+  data: { memberVisibility },
+} = await groupAgent.call('app.certified.group.settings.get', { repo: groupDid })
+await groupAgent.call(
+  'app.certified.group.settings.set',
+  {},
+  { repo: groupDid, memberVisibility: 'perMember' },
+  { encoding: 'application/json' },
+)
+
+// Choose per member, and set the public role title (admin; for themselves or members below them)
+await groupAgent.call(
+  'app.certified.group.member.update',
+  {},
+  { repo: groupDid, memberDid: 'did:plc:member', public: true, note: 'Treasurer' },
+  { encoding: 'application/json' },
+)
+
+// Remove a member: their award is ended (validUntil), or deleted with eraseHistory
+await groupAgent.call(
+  'app.certified.group.member.remove',
+  {},
+  { repo: groupDid, memberDid: 'did:plc:member', eraseHistory: true },
+  { encoding: 'application/json' },
+)
+```
+
+Things to know:
+
+- **Don't write membership records yourself.** `createRecord`, `putRecord` and `deleteRecord` refuse to create a `membership` badge definition, award the group's membership badge, or touch a membership record CGS published (`403`). Use the endpoints above.
+- **A changed role title needs a new acceptance.** A response names one exact version of the award, so rewriting `note` makes the member's earlier acceptance stop counting. Set the title when you add the member, if you can.
+- **Publishing failures are explicit.** `member.add` and `member.remove` change nothing and return `502 UpstreamFailure` if the award can't be written. `member.update` and `settings.set` keep the saved change and return `502`; call them again to finish.
+
+**Accepting for the member.** The acceptance must be written to the member's own repo, with the member's own session (for example through `respondToBadgeAward` in `@hypercerts-org/sdk/badge`). An app that has already asked its users whether to show their organizations publicly can write the acceptance for those who agreed, once `member.add` returns an `awardUri`:
+
+```typescript
+import { respondToBadgeAward } from '@hypercerts-org/sdk/badge'
+
+// As the member (their OAuth session), not as the group
+await respondToBadgeAward(memberContext, { award: { uri: awardUri }, response: 'accepted' })
+```
+
+To show a person's organizations, list the awards naming them through the Hypercerts API, then keep only the ones an app may trust: the award's author is the definition's author and appears in its `allowedIssuers`, and `validUntil`, if set, hasn't passed.
+
+```typescript
+const { badgeAwards } = await api.call(app.certified.badge.listBadgeAwards, {
+  subjects: [personDid],
+  badgeTypes: ['membership'],
+  responses: ['accepted'],
+})
 ```
 
 ## Querying the audit log
@@ -589,6 +649,9 @@ All error responses follow this shape:
 | `app.certified.group.member.add`                | procedure | admin         | Add a member                                                      |
 | `app.certified.group.member.remove`             | procedure | admin/self    | Remove a member                                                   |
 | `app.certified.group.member.list`               | query     | member        | List members with pagination                                      |
+| `app.certified.group.member.update`             | procedure | admin         | Change a member's public listing and role title                   |
+| `app.certified.group.settings.get`              | query     | member        | Read the group's settings (`memberVisibility`)                    |
+| `app.certified.group.settings.set`              | procedure | admin         | Change the group's settings                                       |
 | `app.certified.group.role.set`                  | procedure | owner         | Change a member's role                                            |
 | `app.certified.group.destroy`                   | procedure | owner         | Remove the group from the service                                 |
 | `app.certified.group.audit.query`               | query     | admin         | Query the audit log                                               |
@@ -601,6 +664,7 @@ All error responses follow this shape:
 | `app.certified.group.keys.delete`               | procedure | member        | Revoke an API key                                                 |
 | `app.certified.groups.membership.list`          | query     | service auth  | List the caller's groups on this service                          |
 | `app.certified.group.admin.setOwner`            | procedure | HTTP Basic    | Operator ownership reassignment                                   |
+| `app.certified.group.admin.syncMemberships`     | procedure | HTTP Basic    | Publish or repair groups' public membership records               |
 
 ## Role quick reference
 

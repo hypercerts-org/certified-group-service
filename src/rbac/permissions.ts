@@ -11,6 +11,9 @@ export type Operation =
   | 'member.add'
   | 'member.remove'
   | 'member.list'
+  | 'member.update'
+  | 'settings.get'
+  | 'settings.set'
   | 'role.set'
   | 'audit.query'
   | 'group.destroy'
@@ -41,6 +44,9 @@ const MIN_ROLE_FOR_OPERATION: Record<Operation, Role> = {
   'putRecord:profile': 'admin',
   'member.add': 'admin',
   'member.remove': 'admin',
+  'member.update': 'admin',
+  'settings.get': 'member',
+  'settings.set': 'admin',
   'audit.query': 'admin',
   'role.set': 'owner',
   'group.destroy': 'owner',

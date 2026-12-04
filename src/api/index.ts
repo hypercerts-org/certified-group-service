@@ -8,6 +8,10 @@ import uploadBlob from './repo/uploadBlob.js'
 import memberAdd from './member/add.js'
 import memberRemove from './member/remove.js'
 import memberList from './member/list.js'
+import memberUpdate from './member/update.js'
+import settingsGet from './settings/get.js'
+import settingsSet from './settings/set.js'
+import adminSyncMemberships from './admin/syncMemberships.js'
 import roleSet from './role/set.js'
 import auditQuery from './audit/query.js'
 import membershipList from './membership/list.js'
@@ -31,6 +35,10 @@ export function registerXrpcMethods(server: Server, ctx: AppContext): void {
   memberAdd(server, ctx)
   memberRemove(server, ctx)
   memberList(server, ctx)
+  memberUpdate(server, ctx)
+  settingsGet(server, ctx)
+  settingsSet(server, ctx)
+  adminSyncMemberships(server, ctx)
   roleSet(server, ctx)
   auditQuery(server, ctx)
   membershipList(server, ctx)

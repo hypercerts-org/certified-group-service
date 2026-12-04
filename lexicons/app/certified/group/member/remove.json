@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "procedure",
-      "description": "Remove a member from the group. Requires admin or owner role.",
+      "description": "Remove a member from the group. Requires admin or owner role, or the member themselves (leaving). A membership award the group published for them is ended (validUntil set to now) and stays as a record of the past membership; with eraseHistory, every membership award the group published for them is deleted instead. The member is removed only after those writes succeed.",
       "input": {
         "encoding": "application/json",
         "schema": {
@@ -16,7 +16,14 @@
               "format": "at-identifier",
               "description": "The handle or DID of the target group. Optional during the #27 deprecation window: omit it and the group is taken from the (deprecated) JWT aud claim instead."
             },
-            "memberDid": { "type": "string", "format": "did" }
+            "memberDid": {
+              "type": "string",
+              "format": "did"
+            },
+            "eraseHistory": {
+              "type": "boolean",
+              "description": "Delete the member's membership awards instead of ending them, so the group's repo keeps no record of the membership. Relays and archives may still hold copies. Defaults to false."
+            }
           }
         }
       },
@@ -28,10 +35,18 @@
         }
       },
       "errors": [
-        { "name": "Unauthorized" },
-        { "name": "Forbidden" },
-        { "name": "MemberNotFound" },
-        { "name": "CannotRemoveOwner" }
+        {
+          "name": "Unauthorized"
+        },
+        {
+          "name": "Forbidden"
+        },
+        {
+          "name": "MemberNotFound"
+        },
+        {
+          "name": "CannotRemoveOwner"
+        }
       ]
     }
   }

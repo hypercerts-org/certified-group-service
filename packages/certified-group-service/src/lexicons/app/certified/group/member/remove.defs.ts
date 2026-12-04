@@ -14,7 +14,7 @@ export const $params = /*#__PURE__*/ l.params();
 
 export type $Params = l.InferOutput<typeof $params>;
 
-export const $input = /*#__PURE__*/ l.jsonPayload({"repo":/*#__PURE__*/ l.optional(/*#__PURE__*/ l.string({"format":"at-identifier"})),"memberDid":/*#__PURE__*/ l.string({"format":"did"})});
+export const $input = /*#__PURE__*/ l.jsonPayload({"repo":/*#__PURE__*/ l.optional(/*#__PURE__*/ l.string({"format":"at-identifier"})),"memberDid":/*#__PURE__*/ l.string({"format":"did"}),"eraseHistory":/*#__PURE__*/ l.optional(/*#__PURE__*/ l.boolean())});
 
 export type $Input<B = l.BinaryData> = l.InferPayload<typeof $input, B>;
 export type $InputBody<B = l.BinaryData> = l.InferPayloadBody<typeof $input, B>;
@@ -24,7 +24,7 @@ export const $output = /*#__PURE__*/ l.jsonPayload({});
 export type $Output<B = l.BinaryData> = l.InferPayload<typeof $output, B>;
 export type $OutputBody<B = l.BinaryData> = l.InferPayloadBody<typeof $output, B>;
 
-/** Remove a member from the group. Requires admin or owner role. */
+/** Remove a member from the group. Requires admin or owner role, or the member themselves (leaving). A membership award the group published for them is ended (validUntil set to now) and stays as a record of the past membership; with eraseHistory, every membership award the group published for them is deleted instead. The member is removed only after those writes succeed. */
 const main = /*#__PURE__*/ l.procedure($nsid, $params, $input, $output, ["Unauthorized","Forbidden","MemberNotFound","CannotRemoveOwner"]);
 
 export { main };

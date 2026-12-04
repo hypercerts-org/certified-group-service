@@ -5,3 +5,4 @@
 export * as add from "./member/add.js";
 export * as list from "./member/list.js";
 export * as remove from "./member/remove.js";
+export * as update from "./member/update.js";

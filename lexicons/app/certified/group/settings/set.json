@@ -1,0 +1,47 @@
+{
+  "lexicon": 1,
+  "id": "app.certified.group.settings.set",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Change the group's settings. Requires admin or owner role. Changing memberVisibility publishes or withdraws the members' membership badge awards to match. The change is saved even if publishing fails; repeat the call to retry.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["repo", "memberVisibility"],
+          "properties": {
+            "repo": {
+              "type": "string",
+              "format": "at-identifier",
+              "description": "The handle or DID of the target group."
+            },
+            "memberVisibility": {
+              "type": "string",
+              "knownValues": ["public", "perMember", "private"],
+              "description": "Who the group publishes a membership badge award for. public: every member (the default). perMember: members whose public choice is set. private: no one; existing awards are withdrawn. A published membership shows in apps only once the member accepts it."
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "ref",
+          "ref": "app.certified.group.settings.get#settings"
+        }
+      },
+      "errors": [
+        {
+          "name": "Unauthorized"
+        },
+        {
+          "name": "Forbidden"
+        },
+        {
+          "name": "InvalidVisibility"
+        }
+      ]
+    }
+  }
+}

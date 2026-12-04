@@ -121,6 +121,7 @@ async function main() {
     memberIndex,
     pendingTransfers,
     ownershipLock,
+    membershipLock: new OwnershipLock(),
     logger,
   }
 

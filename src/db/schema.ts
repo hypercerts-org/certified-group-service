@@ -14,6 +14,8 @@ export interface GroupDatabase {
   group_audit_log: GroupAuditLogTable
   group_api_keys: GroupApiKeysTable
   pending_ownership_transfer: PendingOwnershipTransferTable
+  group_settings: GroupSettingsTable
+  membership_awards: MembershipAwardsTable
 }
 
 interface GroupsTable {
@@ -34,6 +36,10 @@ interface GroupMembersTable {
   role: 'member' | 'admin' | 'owner'
   added_by: string
   added_at: Generated<string>
+  /** 1 when an admin chose to make this membership public (used in `perMember` mode). */
+  public: Generated<number>
+  /** The member's public role title, published as the award's `note`. */
+  note: string | null
 }
 
 interface MemberIndexTable {
@@ -80,4 +86,21 @@ interface PendingOwnershipTransferTable {
   recipient_did: string
   created_at: Generated<string>
   expires_at: string
+}
+
+export type MemberVisibility = 'public' | 'perMember' | 'private'
+
+interface GroupSettingsTable {
+  id: Generated<number> // always 1 — pinned single row (see migration 006)
+  member_visibility: Generated<MemberVisibility>
+  membership_definition_uri: string | null
+  membership_definition_cid: string | null
+  membership_definition_record: string | null
+}
+
+interface MembershipAwardsTable {
+  uri: string
+  member_did: string
+  record: string // JSON of the award as last written
+  ended_at: string | null
 }

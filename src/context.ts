@@ -27,5 +27,7 @@ export interface AppContext {
   memberIndex: MemberIndexWriter
   pendingTransfers: PendingTransferStore
   ownershipLock: OwnershipLock
+  /** Per-group lock around public-membership changes (src/membership/publish.ts). */
+  membershipLock: OwnershipLock
   logger: Logger
 }

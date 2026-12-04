@@ -3,3 +3,4 @@
  */
 
 export * as setOwner from "./admin/setOwner.js";
+export * as syncMemberships from "./admin/syncMemberships.js";

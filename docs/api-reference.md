@@ -227,6 +227,8 @@ These endpoints proxy requests to the group's backing PDS after authentication a
 
 Each record operation accepts both the standard AT Protocol NSID and a custom alias. For example, `com.atproto.repo.createRecord` and `app.certified.group.repo.createRecord` are interchangeable. The custom NSIDs are useful when the client's PDS needs an explicit lexicon to route via `atproto-proxy`.
 
+The group's [public membership](#public-membership) records are written only by the service. `createRecord`, `putRecord` and `deleteRecord` refuse, with `403 Forbidden` and a `denied` audit entry, any write that would create an `app.certified.badge.definition` with `badgeType: "membership"`, create an `app.certified.badge.award` of the group's membership badge, or change or delete a membership record the service published. This holds for every role, owner included.
+
 ### `POST /xrpc/com.atproto.repo.createRecord`
 
 Alias: `POST /xrpc/app.certified.group.repo.createRecord`
@@ -474,6 +476,33 @@ curl -X POST "https://group-service.example.com/xrpc/com.atproto.repo.uploadBlob
 
 ## Member management
 
+### Public membership
+
+A group's roster is private. A group can make its memberships public, so apps can show which organizations a person belongs to. A public membership is a handshake:
+
+1. **The group says it.** The service publishes an `app.certified.badge.award` in the group's repo whose `subject` is the member's DID. It awards the group's own membership badge: an `app.certified.badge.definition` with `badgeType: "membership"` and `allowedIssuers: [<group DID>]`, written once per group. The award's `note` carries the member's public role title, if any; `validFrom` is when they joined.
+2. **The member accepts it.** The member writes an `app.certified.badge.response` with `response: "accepted"` in their own repo. Apps show a membership only once both exist. The response names an exact version of the award, so an award the group edits (a new role title) needs a new acceptance.
+
+The group's [`memberVisibility` setting](#group-settings) decides who gets an award:
+
+| Value       | Awards                                                                             |
+| ----------- | ---------------------------------------------------------------------------------- |
+| `public`    | Every member (the default, for new and existing groups).                           |
+| `perMember` | Members whose `public` choice is set (`member.add`/`member.update`, default true). |
+| `private`   | No one. Switching to private deletes the existing awards.                          |
+
+An award is public as soon as it is written, before the member accepts it: anyone reading the group's repo sees that the group lists that person. `member.remove` ends the award (sets `validUntil`), leaving a record of the past membership; with `eraseHistory` it deletes every award the group published for that person instead. Relays and archives may keep copies of deleted records.
+
+Every change is saved first and then published. If the write to the group's PDS fails, `member.add` and `member.remove` change nothing and return `502`; `member.update` and `settings.set` keep the saved change and return `502`, and repeating the call publishes it. [`admin.syncMemberships`](#post-xrpcappcertifiedgroupadminsyncmemberships) publishes awards for groups and members that existed before public membership.
+
+The group's settings and roster in this service decide what is published, not the records themselves. Whoever holds the group account's own credentials can still delete or edit the definition or an award on the PDS directly, past this service. The service reads what the repo holds before it writes, whenever it next works on that member (`member.add`, `member.update`, `member.remove`) or on the whole group (`settings.set`, `admin.syncMemberships`). What a deleted award means depends on the setting:
+
+- `public`: the setting wins. The award is written back exactly as the service wrote it, at the same URI. Its CID is then unchanged, so the member's acceptance counts again.
+- `perMember`: the deletion is the group's decision. The member's `public` choice becomes `false` (with an audit entry, actor the group's DID), and the award is not written back. Listing them again (`member.update` with `public: true`) publishes a new award, which they accept anew.
+- `private`, or a member who has left: the service only forgets the record.
+
+The definition, and any record edited rather than deleted, are always put back as the service wrote them.
+
 ### `POST /xrpc/app.certified.group.member.add`
 
 Add a new member to the group.
@@ -490,11 +519,15 @@ The target group is named by the optional `repo` body field (a handle or DID), w
 {
   "repo": "did:plc:group123",
   "memberDid": "did:plc:newmember",
-  "role": "member"
+  "role": "member",
+  "public": true,
+  "note": "Programme lead"
 }
 ```
 
 The `role` field must be `"member"` or `"admin"`. The owner role cannot be assigned via any endpoint — it is fixed at registration and is immutable.
+
+`public` (optional, default `true`) and `note` (optional, at most 500 characters) control the [public membership](#public-membership): `public` is the member's publish choice, used when the group's `memberVisibility` is `perMember`; `note` is their public role title. If the group publishes this membership and the award cannot be written, the member is not added and the call returns `502`.
 
 **Response (200):**
 
@@ -503,9 +536,14 @@ The `role` field must be `"member"` or `"admin"`. The owner role cannot be assig
   "memberDid": "did:plc:newmember",
   "role": "member",
   "addedBy": "did:plc:caller",
-  "addedAt": "2026-01-15T12:00:00Z"
+  "addedAt": "2026-01-15T12:00:00Z",
+  "public": true,
+  "note": "Programme lead",
+  "awardUri": "at://did:plc:group123/app.certified.badge.award/3lbxyz"
 }
 ```
+
+`awardUri` is the membership award the group now publishes for the member; it is absent when the group does not publish this membership.
 
 **Errors:**
 
@@ -515,6 +553,7 @@ The `role` field must be `"member"` or `"admin"`. The owner role cannot be assig
 | 401  | AuthenticationRequired | Missing or invalid JWT                                              |
 | 403  | Forbidden              | Caller lacks admin role, or an API key lacks the `member.add` scope |
 | 409  | MemberAlreadyExists    | The DID is already a member                                         |
+| 502  | UpstreamFailure        | The membership award could not be written; the member was not added |
 
 **Example:**
 
@@ -546,9 +585,12 @@ The target group is named by the optional `repo` body field (a handle or DID), w
 ```json
 {
   "repo": "did:plc:group123",
-  "memberDid": "did:plc:targetmember"
+  "memberDid": "did:plc:targetmember",
+  "eraseHistory": false
 }
 ```
+
+If the group published a [membership award](#public-membership) for the member, it is ended: `validUntil` is set to now and the award stays as a record of the past membership. With `eraseHistory: true` (optional, default `false`), every membership award the group published for the member is deleted instead. The member is removed only after those writes succeed; if they fail, nothing changes and the call returns `502`.
 
 **Response (200):**
 
@@ -564,6 +606,7 @@ The target group is named by the optional `repo` body field (a handle or DID), w
 | 401  | AuthenticationRequired | Missing or invalid JWT                                                                                                                      |
 | 403  | Forbidden              | Caller lacks admin role, target has equal/higher role than caller (and is not removing self), or an API key lacks the `member.remove` scope |
 | 404  | MemberNotFound         | Target is not a group member                                                                                                                |
+| 502  | UpstreamFailure        | The membership award could not be ended or erased; the member was not removed                                                               |
 
 **Example:**
 
@@ -604,13 +647,17 @@ The target group is named by the `repo` querystring parameter (`?repo=<handle-or
       "did": "did:plc:owner1",
       "role": "owner",
       "addedBy": "did:plc:owner1",
-      "addedAt": "2026-01-01T00:00:00Z"
+      "addedAt": "2026-01-01T00:00:00Z",
+      "public": true,
+      "note": "Founder",
+      "awardUri": "at://did:plc:group123/app.certified.badge.award/3lbabc"
     },
     {
       "did": "did:plc:admin1",
       "role": "admin",
       "addedBy": "did:plc:owner1",
-      "addedAt": "2026-01-02T00:00:00Z"
+      "addedAt": "2026-01-02T00:00:00Z",
+      "public": false
     }
   ],
   "cursor": "MjAyNi0wMS0wMlQwMDowMDowMFo6OmRpZDpwbGM6YWRtaW4x"
@@ -618,6 +665,42 @@ The target group is named by the `repo` querystring parameter (`?repo=<handle-or
 ```
 
 Members are ordered by `added_at ASC, member_did ASC`. The cursor is a base64-encoded string of `added_at::member_did`.
+
+`public`, `note` and `awardUri` describe each member's [public membership](#public-membership): their publish choice, their public role title, and the award the group currently publishes for them, if any. Whether the member accepted it is public data in their own repo, read through the Hypercerts API (`app.certified.badge.listBadgeAwards`), not here.
+
+---
+
+### `POST /xrpc/app.certified.group.member.update`
+
+Change how a member appears publicly: their publish choice and their public role title. The service then publishes, rewrites or withdraws their [membership award](#public-membership) to match.
+
+**Required role:** admin. An admin can update themselves and members with a lower role; the owner can update anyone.
+
+Callable by an [API key](#authenticating-with-an-api-key) holding `rpc:app.certified.group.member.update`, capped by the issuing member's current role. A key caller puts `repo` on the querystring.
+
+**Request body:**
+
+```json
+{
+  "repo": "did:plc:group123",
+  "memberDid": "did:plc:member1",
+  "public": true,
+  "note": "Treasurer"
+}
+```
+
+Omit `public` or `note` to keep the current value; `note: ""` clears the role title. A changed role title rewrites the award, and the member has to accept it again before apps show it. The change is saved even if publishing fails (`502`); repeat the call, with the same or no fields, to retry.
+
+**Response (200):** the member, as in [`member.list`](#get-xrpcappcertifiedgroupmemberlist).
+
+**Errors:**
+
+| Code | Name                   | Description                                                                                |
+| ---- | ---------------------- | ------------------------------------------------------------------------------------------ |
+| 401  | AuthenticationRequired | Missing or invalid JWT                                                                     |
+| 403  | Forbidden              | Caller lacks admin role, target has an equal or higher role, or an API key lacks the scope |
+| 404  | MemberNotFound         | Target is not a group member                                                               |
+| 502  | UpstreamFailure        | The award could not be written; the change is saved and a repeated call publishes it       |
 
 **Example:**
 
@@ -682,6 +765,55 @@ curl -X POST https://group-service.example.com/xrpc/app.certified.group.role.set
     "role": "admin"
   }'
 ```
+
+---
+
+## Group settings
+
+### `GET /xrpc/app.certified.group.settings.get`
+
+Read the group's settings.
+
+**Required role:** member
+
+Callable by an API key holding `rpc:app.certified.group.settings.get`.
+
+**Query parameters:** `repo` (required): the target group, a handle or DID.
+
+**Response (200):**
+
+```json
+{ "memberVisibility": "public" }
+```
+
+`memberVisibility` is `public`, `perMember` or `private`; see [Public membership](#public-membership).
+
+---
+
+### `POST /xrpc/app.certified.group.settings.set`
+
+Change the group's settings. Changing `memberVisibility` publishes or withdraws every member's membership award to match.
+
+**Required role:** admin
+
+Callable by an API key holding `rpc:app.certified.group.settings.set`, capped by the issuing member's current role.
+
+**Request body:**
+
+```json
+{ "repo": "did:plc:group123", "memberVisibility": "perMember" }
+```
+
+**Response (200):** the settings, as in `settings.get`.
+
+**Errors:**
+
+| Code | Name                   | Description                                                                         |
+| ---- | ---------------------- | ----------------------------------------------------------------------------------- |
+| 400  | InvalidVisibility      | `memberVisibility` is not `public`, `perMember` or `private`                        |
+| 401  | AuthenticationRequired | Missing or invalid JWT                                                              |
+| 403  | Forbidden              | Caller lacks admin role, or an API key lacks the scope                              |
+| 502  | UpstreamFailure        | Some awards could not be written; the setting is saved and a repeated call finishes |
 
 ---
 
@@ -1237,3 +1369,52 @@ curl -X POST https://group-service.example.com/xrpc/app.certified.group.admin.se
 > Because the change is applied in-process (through the same database connection
 > the read paths use), it takes effect immediately — no service restart is
 > needed.
+
+---
+
+### `POST /xrpc/app.certified.group.admin.syncMemberships`
+
+Bring groups' published [membership awards](#public-membership) in line with their settings and rosters. Use it once after deploying public membership, to publish awards for groups and members that existed before it, and to repair a group whose publishing failed. Safe to repeat: it writes only what is missing or out of date.
+
+**Request body:**
+
+```json
+{ "repo": "did:plc:group123" }
+```
+
+Name one group with `repo`, or omit it to page through every group by DID with `limit` (1-100, default 25) and the `cursor` from the previous response.
+
+**Response (200):**
+
+```json
+{
+  "groups": [
+    { "did": "did:plc:group123", "ok": true },
+    { "did": "did:plc:group456", "ok": false, "error": "Upstream PDS error: …" }
+  ],
+  "cursor": "did:plc:group456"
+}
+```
+
+A group that fails is reported and does not stop the page. `cursor` is present while more groups remain.
+
+**Errors:**
+
+| Code | Name                   | Description                                                                              |
+| ---- | ---------------------- | ---------------------------------------------------------------------------------------- |
+| 401  | AuthenticationRequired | Missing/invalid Basic credentials, or admin endpoints disabled (no `CGS_ADMIN_PASSWORD`) |
+| 404  | UnknownGroup           | `repo` does not resolve to a managed group                                               |
+
+**Example** (every group):
+
+```bash
+cursor=""
+while :; do
+  body=$(jq -n --arg c "$cursor" 'if $c == "" then {} else {cursor: $c} end')
+  res=$(curl -s -X POST https://group-service.example.com/xrpc/app.certified.group.admin.syncMemberships \
+    -u "admin:$CGS_ADMIN_PASSWORD" -H "Content-Type: application/json" -d "$body")
+  echo "$res" | jq -c '.groups[] | select(.ok == false)'
+  cursor=$(echo "$res" | jq -r '.cursor // empty')
+  [ -z "$cursor" ] && break
+done
+```
