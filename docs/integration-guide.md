@@ -400,12 +400,12 @@ Creates a new record in the group's repository. Tracks the caller as author (use
 **NSID:** `app.certified.group.repo.putRecord`
 **Required role:** depends on context
 
-| Scenario                                                         | Required role |
-| ---------------------------------------------------------------- | ------------- |
-| Creating new record (no existing author)                         | member        |
-| Updating a record you authored                                   | member        |
-| Updating another member's record                                 | admin         |
-| Editing the group profile (`app.bsky.actor.profile` rkey `self`) | admin         |
+| Scenario                                                                                                                                  | Required role |
+| ----------------------------------------------------------------------------------------------------------------------------------------- | ------------- |
+| Creating new record (no existing author)                                                                                                  | member        |
+| Updating a record you authored                                                                                                            | member        |
+| Updating another member's record                                                                                                          | admin         |
+| Editing a group profile record (`app.bsky.actor.profile`, `app.certified.actor.profile`, `app.certified.actor.organization`, rkey `self`) | admin         |
 
 ```typescript
 // Edit the group profile (admin only)
@@ -608,12 +608,12 @@ All error responses follow this shape:
 
 Roles are **per-group**, not global. A user can be an owner of one group, a member of another, and not part of a third. Every permission check is scoped to a single group — the one named by the request's `repo` field (legacy callers still name it via the JWT's `aud` claim; see [#27 migration](#migrating-from-the-legacy-aud-form-27)).
 
-| Role       | Can do (within that group)                                                                                   |
-| ---------- | ------------------------------------------------------------------------------------------------------------ |
-| _(anyone)_ | Read records (`getRecord`, `listRecords`) — reads go to the PDS, not the group service                       |
-| **member** | Create records, edit/delete own records, upload blobs, list members                                          |
-| **admin**  | Everything above + edit/delete any member's records, edit group profile, add/remove members, query audit log |
-| **owner**  | Everything above + change member/admin roles and initiate ownership transfer                                 |
+| Role       | Can do (within that group)                                                                                                               |
+| ---------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| _(anyone)_ | Read records (`getRecord`, `listRecords`) — reads go to the PDS, not the group service                                                   |
+| **member** | Create records, edit/delete own records, upload blobs, list members                                                                      |
+| **admin**  | Everything above + edit/delete any member's records, create/edit/delete the group's profile records, add/remove members, query audit log |
+| **owner**  | Everything above + change member/admin roles and initiate ownership transfer                                                             |
 
 Key constraints:
 

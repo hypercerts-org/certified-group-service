@@ -96,7 +96,9 @@ const OPERATION_REPO_ACTION: Partial<Record<Operation, RepoAction>> = {
   createRecord: 'create',
   putOwnRecord: 'update',
   putAnyRecord: 'update',
+  'createRecord:profile': 'create',
   'putRecord:profile': 'update',
+  'deleteRecord:profile': 'delete',
   deleteOwnRecord: 'delete',
   deleteAnyRecord: 'delete',
 }

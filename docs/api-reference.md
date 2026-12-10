@@ -233,7 +233,14 @@ Alias: `POST /xrpc/app.certified.group.repo.createRecord`
 
 Create a new record in the group's repository.
 
-**Required role:** member
+**Required role:**
+
+| Scenario                                    | Operation              | Required role |
+| ------------------------------------------- | ---------------------- | ------------- |
+| Creating any other record                   | `createRecord`         | member        |
+| Creating one of the group's profile records | `createRecord:profile` | admin         |
+
+The group's profile records are `app.bsky.actor.profile`, `app.certified.actor.profile` and `app.certified.actor.organization`, each with rkey `self`. Only admins may create, change or delete them, whoever created them, and they get no authorship entry.
 
 The target group is named by the `repo` body field (a handle or DID), with JWT `aud` = service DID. The legacy `aud` = group DID form (no `repo`) still works but is deprecated; see [Targeting a group](#targeting-a-group).
 
@@ -301,7 +308,7 @@ Update an existing record or create one at a specific key.
 
 | Scenario                                                                | Operation           | Required role |
 | ----------------------------------------------------------------------- | ------------------- | ------------- |
-| Updating `app.bsky.actor.profile` with rkey `self`                      | `putRecord:profile` | admin         |
+| Updating one of the group's profile records (see `createRecord`)        | `putRecord:profile` | admin         |
 | Updating a record you authored                                          | `putOwnRecord`      | member        |
 | Updating another member's record                                        | `putAnyRecord`      | admin         |
 | Writing at an untracked key with `putAnyRecord` access                  | `putAnyRecord`      | admin         |
@@ -374,10 +381,11 @@ Delete a record from the group's repository.
 
 **Required role:**
 
-| Scenario                         | Operation         | Required role |
-| -------------------------------- | ----------------- | ------------- |
-| Deleting a record you authored   | `deleteOwnRecord` | member        |
-| Deleting another member's record | `deleteAnyRecord` | admin         |
+| Scenario                                                         | Operation              | Required role |
+| ---------------------------------------------------------------- | ---------------------- | ------------- |
+| Deleting a record you authored                                   | `deleteOwnRecord`      | member        |
+| Deleting another member's record                                 | `deleteAnyRecord`      | admin         |
+| Deleting one of the group's profile records (see `createRecord`) | `deleteRecord:profile` | admin         |
 
 The target group is named by the `repo` body field (a handle or DID), with JWT `aud` = service DID. The legacy `aud` = group DID form (no `repo`) still works but is deprecated; see [Targeting a group](#targeting-a-group).
 
@@ -431,14 +439,16 @@ Apply up to 200 creates, updates and deletes to the group's repository in one co
 
 **Required role:** each write needs the same role as the matching single-record call, checked before anything is sent to the PDS. If any write is refused, the whole batch is refused with `403` and nothing is written.
 
-| Write                                                  | Operation           | Required role |
-| ------------------------------------------------------ | ------------------- | ------------- |
-| `#create`                                              | `createRecord`      | member        |
-| `#update` of a record you authored                     | `putOwnRecord`      | member        |
-| `#update` of any other record                          | `putAnyRecord`      | admin         |
-| `#update` of `app.bsky.actor.profile` with rkey `self` | `putRecord:profile` | admin         |
-| `#delete` of a record you authored                     | `deleteOwnRecord`   | member        |
-| `#delete` of any other record                          | `deleteAnyRecord`   | admin         |
+| Write                                                    | Operation              | Required role |
+| -------------------------------------------------------- | ---------------------- | ------------- |
+| `#create`                                                | `createRecord`         | member        |
+| `#create` of a group profile record (see `createRecord`) | `createRecord:profile` | admin         |
+| `#update` of a record you authored                       | `putOwnRecord`         | member        |
+| `#update` of any other record                            | `putAnyRecord`         | admin         |
+| `#update` of a group profile record                      | `putRecord:profile`    | admin         |
+| `#delete` of a record you authored                       | `deleteOwnRecord`      | member        |
+| `#delete` of any other record                            | `deleteAnyRecord`      | admin         |
+| `#delete` of a group profile record                      | `deleteRecord:profile` | admin         |
 
 An API key needs a matching `repo:<collection>?action=create|update|delete` scope for every write.
 
@@ -1187,7 +1197,9 @@ Every audited operation produces one of the following `action` strings. Denied o
 | `createRecord`              | Record created (via `createRecord` or `putRecord` for a new rkey) | `{ collection, rkey }`                              |
 | `putOwnRecord`              | Caller updated a record they authored                             | `{ collection, rkey }`                              |
 | `putAnyRecord`              | Updated another member's record or wrote at an untracked key      | `{ collection, rkey }`                              |
-| `putRecord:profile`         | Group profile updated (`app.bsky.actor.profile` rkey `self`)      | `{ collection, rkey }`                              |
+| `createRecord:profile`      | Group profile record created (see `createRecord`)                 | `{ collection, rkey }`                              |
+| `putRecord:profile`         | Group profile record updated                                      | `{ collection, rkey }`                              |
+| `deleteRecord:profile`      | Group profile record deleted                                      | `{ collection, rkey }`                              |
 | `deleteOwnRecord`           | Caller deleted a record they authored                             | `{ collection, rkey }`                              |
 | `deleteAnyRecord`           | Caller deleted another member's record                            | `{ collection, rkey }`                              |
 | `uploadBlob`                | Blob uploaded via `uploadBlob`                                    | _(none)_                                            |

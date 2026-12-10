@@ -107,13 +107,20 @@ function toPdsWrite(write: Write): PdsWrite {
 /**
  * The RBAC operation a write needs: the same rule as the single-record methods.
  *
+ * - The group's profile records (see `isGroupProfile`) are admin-only for every
+ *   action, whoever wrote them.
  * - create: `createRecord`. A batch create fails at the PDS if the key already
  *   exists, so it can never overwrite (putRecord's create-only guard is built in).
- * - update: `putRecord:profile` for the group's Bluesky profile, otherwise
- *   own/any by recorded authorship. With no authorship row the caller is not
- *   known to have written the record, so it needs `putAnyRecord`.
+ * - update: own/any by recorded authorship. With no authorship row the caller
+ *   is not known to have written the record, so it needs `putAnyRecord`.
  * - delete: own/any by recorded authorship, as deleteRecord.
  */
+const PROFILE_OPERATION = {
+  create: 'createRecord:profile',
+  update: 'putRecord:profile',
+  delete: 'deleteRecord:profile',
+} as const satisfies Record<Write['action'], Operation>
+
 async function operationFor(
   ctx: AppContext,
   groupDb: Kysely<GroupDatabase>,
@@ -121,10 +128,10 @@ async function operationFor(
   callerDid: string,
   write: Write,
 ): Promise<Operation> {
-  if (write.action === 'create') return 'createRecord'
-  if (write.action === 'update' && isGroupProfile(write.collection, write.rkey)) {
-    return 'putRecord:profile'
+  if (isGroupProfile(write.collection, write.rkey)) {
+    return PROFILE_OPERATION[write.action]
   }
+  if (write.action === 'create') return 'createRecord'
   const uri = `at://${groupDid}/${write.collection}/${write.rkey}`
   const own = await ctx.rbac.isAuthor(groupDb, uri, callerDid)
   if (write.action === 'update') return own ? 'putOwnRecord' : 'putAnyRecord'
@@ -205,10 +212,11 @@ export default function (server: Server, ctx: AppContext) {
             collection: write.collection,
             rkey: uri?.split('/').pop(),
           })
-          if (uri === undefined || operations[i] === 'putRecord:profile') continue
+          if (uri === undefined) continue
           if (write.action === 'delete') {
             await trx.deleteFrom('group_record_authors').where('record_uri', '=', uri).execute()
-          } else {
+          } else if (!isGroupProfile(write.collection, write.rkey)) {
+            // Profile records get no authorship row, as in createRecord and putRecord.
             await trx
               .insertInto('group_record_authors')
               .values({ record_uri: uri, author_did: callerDid, collection: write.collection })

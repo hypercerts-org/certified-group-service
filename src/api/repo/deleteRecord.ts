@@ -8,7 +8,7 @@ import {
   resolveGroupDid,
   type AuthedMethodConfig,
 } from '../util.js'
-import type { Operation } from '../../rbac/permissions.js'
+import { isGroupProfile, type Operation } from '../../rbac/permissions.js'
 
 export default function (server: Server, ctx: AppContext) {
   const config: AuthedMethodConfig = {
@@ -24,8 +24,12 @@ export default function (server: Server, ctx: AppContext) {
 
       const groupDb = ctx.groupDbs.get(groupDid)
       const recordUri = `at://${groupDid}/${input.collection}/${input.rkey}`
-      const isAuthor = await ctx.rbac.isAuthor(groupDb, recordUri, callerDid)
-      const operation: Operation = isAuthor ? 'deleteOwnRecord' : 'deleteAnyRecord'
+      // The group's profile records are admin-only whoever wrote them.
+      const operation: Operation = isGroupProfile(input.collection, input.rkey)
+        ? 'deleteRecord:profile'
+        : (await ctx.rbac.isAuthor(groupDb, recordUri, callerDid))
+          ? 'deleteOwnRecord'
+          : 'deleteAnyRecord'
 
       await assertCanWithAudit(
         ctx,
