@@ -64,10 +64,12 @@ describe('applyWrites', () => {
   let app: Express
   let forwarded: { repo: string; writes: PdsWrite[]; swapCommit?: string } | undefined
   let pdsError: Error | undefined
+  let omitResults: boolean
 
   beforeEach(async () => {
     forwarded = undefined
     pdsError = undefined
+    omitResults = false
     const test = await createTestContext()
     ctx = test.ctx
     groupDb = test.groupDb
@@ -82,6 +84,7 @@ describe('applyWrites', () => {
                 applyWrites: async (input: NonNullable<typeof forwarded>) => {
                   forwarded = input
                   if (pdsError) throw pdsError
+                  if (omitResults) return { data: { commit: { cid: CID, rev: '3kabc' } } }
                   return {
                     data: {
                       commit: { cid: CID, rev: '3kabc' },
@@ -111,7 +114,11 @@ describe('applyWrites', () => {
       .send({ repo: GROUP, ...body })
 
   const authors = () =>
-    groupDb.selectFrom('group_record_authors').select(['record_uri', 'author_did']).execute()
+    groupDb
+      .selectFrom('group_record_authors')
+      .select(['record_uri', 'author_did'])
+      .orderBy('record_uri')
+      .execute()
 
   it('forwards the batch to the PDS and records authorship and audit for each write', async () => {
     const res = await post({ writes: [create('a'), create()], swapCommit: CID })
@@ -132,12 +139,10 @@ describe('applyWrites', () => {
       ],
     })
     // The second create's key was assigned by the PDS; its URI comes from the result.
-    expect(await authors()).toEqual(
-      expect.arrayContaining([
-        { record_uri: uri('a'), author_did: CALLER },
-        { record_uri: uri('auto1'), author_did: CALLER },
-      ]),
-    )
+    expect(await authors()).toEqual([
+      { record_uri: uri('a'), author_did: CALLER },
+      { record_uri: uri('auto1'), author_did: CALLER },
+    ])
     const audit = await groupDb.selectFrom('group_audit_log').selectAll().execute()
     expect(audit.filter((e) => e.result === 'permitted')).toHaveLength(2)
   })
@@ -208,6 +213,40 @@ describe('applyWrites', () => {
     expect(forwarded).toBeUndefined()
   })
 
+  it('refuses a member who creates then deletes the same key in one batch', async () => {
+    // Authorization uses the authorship table as it was before the batch, so the
+    // delete targets a record with no recorded author and needs admin.
+    const res = await post({ writes: [create('x'), del('x')] })
+    expect(res.status).toBe(403)
+    expect(forwarded).toBeUndefined()
+  })
+
+  it('applies authorship changes in write order when a key is touched twice', async () => {
+    await seedAuthorship(groupDb, uri('x'), CALLER, POST)
+    expect((await post({ writes: [del('x'), create('x')] })).status).toBe(200)
+    expect(await authors()).toEqual([{ record_uri: uri('x'), author_did: CALLER }])
+
+    await groupDb.updateTable('group_members').set({ role: 'admin' }).execute()
+    expect((await post({ writes: [create('y'), del('y')] })).status).toBe(200)
+    expect(await authors()).toEqual([{ record_uri: uri('x'), author_did: CALLER }])
+  })
+
+  it('still succeeds when the PDS omits results, tracking only writes with a known key', async () => {
+    omitResults = true
+    const res = await post({ writes: [create('a'), create()] })
+    expect(res.status).toBe(200)
+    expect(await authors()).toEqual([{ record_uri: uri('a'), author_did: CALLER }])
+  })
+
+  it('refuses an API key with only create scope from updating, even its own record', async () => {
+    await seedAuthorship(groupDb, uri('mine'), CALLER, POST)
+    ctx.authVerifier = apiKeyAuth([`repo:${POST}?action=create`])
+    app = createTestApp(ctx, (s, c) => applyWrites(s, c))
+
+    expect((await post({ writes: [update('mine')] })).status).toBe(403)
+    expect(forwarded).toBeUndefined()
+  })
+
   it('forwards a PDS 4xx (such as InvalidSwap) and records nothing', async () => {
     pdsError = new XRPCError(400, 'InvalidSwap', 'Commit was at a different CID')
 
@@ -222,6 +261,10 @@ describe('applyWrites', () => {
     ['more than 200 writes', { writes: Array.from({ length: 201 }, (_, i) => create(`k${i}`)) }],
     ['an unknown write type', { writes: [{ ...create('a'), $type: 'x#upsert' }] }],
     ['an update without rkey', { writes: [{ ...update('a'), rkey: undefined }] }],
+    ['a $type from another lexicon', { writes: [{ ...create('a'), $type: 'foo.bar#create' }] }],
+    ['a write that is not an object', { writes: ['create'] }],
+    ['a write without collection', { writes: [{ ...create('a'), collection: undefined }] }],
+    ['a create without value', { writes: [{ ...create('a'), value: undefined }] }],
   ])('rejects %s with 400 before reaching the PDS', async (_label, body) => {
     const res = await post(body, 'com.atproto.repo.applyWrites')
     expect(res.status).toBe(400)

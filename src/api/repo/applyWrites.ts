@@ -4,7 +4,7 @@ import { InvalidRequestError } from '@atproto/xrpc-server'
 import type { Kysely } from 'kysely'
 import type { AppContext } from '../../context.js'
 import type { GroupDatabase } from '../../db/schema.js'
-import type { Operation } from '../../rbac/permissions.js'
+import { isGroupProfile, type Operation } from '../../rbac/permissions.js'
 import {
   registerAuthedMethod,
   jsonResponse,
@@ -30,16 +30,25 @@ function isObject(v: unknown): v is RecordValue {
   return typeof v === 'object' && v !== null && !Array.isArray(v)
 }
 
+/** The lexicons a write's `$type` may come from: ours, or the com.atproto alias. */
+const WRITE_TYPE_PREFIXES = [
+  'app.certified.group.repo.applyWrites#',
+  'com.atproto.repo.applyWrites#',
+]
+
 /**
  * Read one write from the request body. Callers of the app.certified lexicon
  * send `$type` `app.certified.group.repo.applyWrites#create` (etc.); callers of
- * the com.atproto alias send `com.atproto.repo.applyWrites#create`. Only the
- * action after `#` matters. The alias is not schema-validated, so check here.
+ * the com.atproto alias send `com.atproto.repo.applyWrites#create`. The alias
+ * is not schema-validated, so check the shape here.
  */
 function parseWrite(raw: unknown, index: number): Write {
   const bad = (msg: string) => new InvalidRequestError(`writes[${index}]: ${msg}`)
   if (!isObject(raw)) throw bad('must be an object')
-  const action = typeof raw.$type === 'string' ? raw.$type.split('#')[1] : undefined
+  const prefix = WRITE_TYPE_PREFIXES.find(
+    (p) => typeof raw.$type === 'string' && raw.$type.startsWith(p),
+  )
+  const action = prefix ? (raw.$type as string).slice(prefix.length) : undefined
   const { collection, rkey, value } = raw
   if (typeof collection !== 'string') throw bad('collection is required')
   if (rkey !== undefined && typeof rkey !== 'string') throw bad('rkey must be a string')
@@ -90,25 +99,18 @@ function toPdsWrite(write: Write): PdsWrite {
  * - delete: own/any by recorded authorship, as deleteRecord.
  */
 async function operationFor(
+  ctx: AppContext,
   groupDb: Kysely<GroupDatabase>,
   groupDid: string,
   callerDid: string,
   write: Write,
 ): Promise<Operation> {
   if (write.action === 'create') return 'createRecord'
-  if (
-    write.action === 'update' &&
-    write.collection === 'app.bsky.actor.profile' &&
-    write.rkey === 'self'
-  ) {
+  if (write.action === 'update' && isGroupProfile(write.collection, write.rkey)) {
     return 'putRecord:profile'
   }
-  const author = await groupDb
-    .selectFrom('group_record_authors')
-    .select('author_did')
-    .where('record_uri', '=', `at://${groupDid}/${write.collection}/${write.rkey}`)
-    .executeTakeFirst()
-  const own = author?.author_did === callerDid
+  const uri = `at://${groupDid}/${write.collection}/${write.rkey}`
+  const own = await ctx.rbac.isAuthor(groupDb, uri, callerDid)
   if (write.action === 'update') return own ? 'putOwnRecord' : 'putAnyRecord'
   return own ? 'deleteOwnRecord' : 'deleteAnyRecord'
 }
@@ -138,7 +140,7 @@ export default function (server: Server, ctx: AppContext) {
       // whole batch (assertCanWithAudit audits the denial and throws).
       const operations: Operation[] = []
       for (const write of writes) {
-        const operation = await operationFor(groupDb, groupDid, callerDid, write)
+        const operation = await operationFor(ctx, groupDb, groupDid, callerDid, write)
         await assertCanWithAudit(
           ctx,
           groupDb,
@@ -162,11 +164,19 @@ export default function (server: Server, ctx: AppContext) {
       )
 
       // The PDS committed the whole batch. Mirror it in the authorship table, as
-      // the single-record methods do, and audit each write.
-      const results = response.data.results ?? []
-      await Promise.all(
-        writes.flatMap((write, i): Promise<unknown>[] => {
-          const result = results[i]
+      // the single-record methods do, and audit each write. Applied in write
+      // order in one transaction, because a batch may touch the same key twice
+      // (for example delete then create).
+      const { results } = response.data
+      if (!results) {
+        ctx.logger.warn(
+          { groupDid },
+          'applyWrites: PDS returned no results; created keys untracked',
+        )
+      }
+      await groupDb.transaction().execute(async (trx) => {
+        for (const [i, write] of writes.entries()) {
+          const result = results?.[i]
           // Creates take their URI from the PDS result (the key may be
           // server-assigned); updates and deletes name their key.
           const uri =
@@ -175,28 +185,22 @@ export default function (server: Server, ctx: AppContext) {
               : write.rkey !== undefined
                 ? `at://${groupDid}/${write.collection}/${write.rkey}`
                 : undefined
-          const audit = ctx.audit.log(groupDb, callerDid, operations[i], 'permitted', {
+          await ctx.audit.log(trx, callerDid, operations[i], 'permitted', {
             collection: write.collection,
             rkey: uri?.split('/').pop(),
           })
-          if (uri === undefined) return [audit]
+          if (uri === undefined || operations[i] === 'putRecord:profile') continue
           if (write.action === 'delete') {
-            return [
-              audit,
-              groupDb.deleteFrom('group_record_authors').where('record_uri', '=', uri).execute(),
-            ]
-          }
-          if (operations[i] === 'putRecord:profile') return [audit]
-          return [
-            audit,
-            groupDb
+            await trx.deleteFrom('group_record_authors').where('record_uri', '=', uri).execute()
+          } else {
+            await trx
               .insertInto('group_record_authors')
               .values({ record_uri: uri, author_did: callerDid, collection: write.collection })
               .onConflict((oc) => oc.column('record_uri').doNothing())
-              .execute(),
-          ]
-        }),
-      )
+              .execute()
+          }
+        }
+      })
 
       return jsonResponse(response.data)
     },
