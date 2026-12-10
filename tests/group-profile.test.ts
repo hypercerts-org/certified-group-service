@@ -149,6 +149,18 @@ describe.each(PROFILES)('the group profile record %s', (collection) => {
     expect(forwarded).toBe(false)
   })
 
+  it('audits a refused create with its rkey', async () => {
+    await call('createRecord', requests().createRecord)
+    const denied = await groupDb
+      .selectFrom('group_audit_log')
+      .select(['action', 'detail'])
+      .where('result', '=', 'denied')
+      .execute()
+    expect(denied).toHaveLength(1)
+    expect(denied[0].action).toBe('createRecord:profile')
+    expect(JSON.parse(denied[0].detail as string)).toMatchObject({ collection, rkey: 'self' })
+  })
+
   it('refuses a member even when they are recorded as its author', async () => {
     // A member could create these before the rule covered them.
     await seedAuthorship(groupDb, uriOf(collection), CALLER, collection)
