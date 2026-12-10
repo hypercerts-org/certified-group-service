@@ -29,7 +29,7 @@ export default function (server: Server, ctx: AppContext) {
       const groupDb = ctx.groupDbs.get(groupDid)
       // The group's profile records are admin-only, and get no authorship row:
       // authorship never decides who may change them.
-      const isProfile = isGroupProfile(input.collection, input.rkey)
+      const isProfile = isGroupProfile(input.collection)
       const operation: Operation = isProfile ? 'createRecord:profile' : 'createRecord'
       await assertCanWithAudit(
         ctx,

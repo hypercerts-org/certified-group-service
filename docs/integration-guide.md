@@ -395,19 +395,19 @@ All write operations go through the group service, which enforces RBAC and logs 
 
 Creates a new record in the group's repository. Tracks the caller as author (used for edit and delete permissions later).
 
-The group's profile records are `app.bsky.actor.profile`, `app.certified.actor.profile` and `app.certified.actor.organization`, each with rkey `self`. Only admins may create, edit or delete them, whoever created them, and they get no author entry.
+The group's profile records are the records in `app.bsky.actor.profile`, `app.certified.actor.profile` and `app.certified.actor.organization`. Their lexicons allow only the key `self`; the rule applies at any key. Only admins may create, edit or delete them, whoever created them, and they get no author entry.
 
 ### putRecord
 
 **NSID:** `app.certified.group.repo.putRecord`
 **Required role:** depends on context
 
-| Scenario                                                                                                                                  | Required role |
-| ----------------------------------------------------------------------------------------------------------------------------------------- | ------------- |
-| Creating new record (no existing author)                                                                                                  | member        |
-| Updating a record you authored                                                                                                            | member        |
-| Updating another member's record                                                                                                          | admin         |
-| Editing a group profile record (`app.bsky.actor.profile`, `app.certified.actor.profile`, `app.certified.actor.organization`, rkey `self`) | admin         |
+| Scenario                                                                                                                              | Required role |
+| ------------------------------------------------------------------------------------------------------------------------------------- | ------------- |
+| Creating new record (no existing author)                                                                                              | member        |
+| Updating a record you authored                                                                                                        | member        |
+| Updating another member's record                                                                                                      | admin         |
+| Editing a group profile record (`app.bsky.actor.profile`, `app.certified.actor.profile`, `app.certified.actor.organization`, any key) | admin         |
 
 ```typescript
 // Edit the group profile (admin only)
