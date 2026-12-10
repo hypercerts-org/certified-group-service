@@ -461,7 +461,9 @@ export class AuthVerifier {
 
   /**
    * Verify a service auth JWT for service-level (cross-group) endpoints.
-   * Audience must be this service's DID rather than a specific group DID.
+   * Audience must be this service's DID rather than a specific group DID: the
+   * bare DID or the DID with our service-id fragment (see `audMatchesService`),
+   * the same rule as group-scoped methods.
    */
   async verifyServiceAuth(req: Request): Promise<{ iss: string }> {
     const authHeader = req.headers.authorization
@@ -475,11 +477,13 @@ export class AuthVerifier {
     const jwtStr = authHeader.slice(7)
     const nsid = this.parseReqNsidFn(req)
 
+    // Pass null for aud — verifyJwt only compares it to one exact string, which
+    // would reject the `#certified_group_service` form. We check it below.
     let payload
     try {
       payload = await this.verifyJwtFn(
         jwtStr,
-        this.serviceDid,
+        null,
         nsid,
         async (did: string, forceRefresh: boolean): Promise<string> => {
           const atprotoData = await this.idResolver.did.resolveAtprotoData(did, forceRefresh)
@@ -491,6 +495,12 @@ export class AuthVerifier {
         error: errMessage(err),
       })
       throw err
+    }
+
+    if (!this.audMatchesService(payload.aud)) {
+      this.logAuthFailure('jwt audience does not match service did', nsid, jwtStr)
+      // Same message and error name verifyJwt used before, so callers see no change.
+      throw new AuthRequiredError('jwt audience does not match service did', 'BadJwtAudience')
     }
 
     try {
