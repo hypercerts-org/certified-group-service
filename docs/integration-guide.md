@@ -40,12 +40,13 @@ Service proxying remains supported as an optional path. It is useful when you wa
 
 The group service uses **custom NSIDs** for record operations instead of the standard `com.atproto.repo.*`:
 
-| Operation       | NSID to use                             |
-| --------------- | --------------------------------------- |
-| Create a record | `app.certified.group.repo.createRecord` |
-| Update a record | `app.certified.group.repo.putRecord`    |
-| Delete a record | `app.certified.group.repo.deleteRecord` |
-| Upload a blob   | `app.certified.group.repo.uploadBlob`   |
+| Operation              | NSID to use                             |
+| ---------------------- | --------------------------------------- |
+| Create a record        | `app.certified.group.repo.createRecord` |
+| Update a record        | `app.certified.group.repo.putRecord`    |
+| Delete a record        | `app.certified.group.repo.deleteRecord` |
+| Several writes at once | `app.certified.group.repo.applyWrites`  |
+| Upload a blob          | `app.certified.group.repo.uploadBlob`   |
 
 **Why use the custom NSIDs?** When using service proxying, the user's PDS recognizes standard `com.atproto.repo.*` methods as local operations. Custom NSIDs such as `app.certified.group.repo.createRecord` make the PDS route the request to the group service instead. This distinction matters for the optional proxy path.
 
@@ -585,6 +586,7 @@ All error responses follow this shape:
 | `app.certified.group.repo.createRecord`         | procedure | member        | Create a record                                                   |
 | `app.certified.group.repo.putRecord`            | procedure | member/admin  | Update or create a record                                         |
 | `app.certified.group.repo.deleteRecord`         | procedure | member/admin  | Delete a record                                                   |
+| `app.certified.group.repo.applyWrites`          | procedure | member/admin  | Apply several creates, updates and deletes atomically             |
 | `app.certified.group.repo.uploadBlob`           | procedure | member        | Upload a blob (5 MB by default; configurable via `MAX_BLOB_SIZE`) |
 | `app.certified.group.member.add`                | procedure | admin         | Add a member                                                      |
 | `app.certified.group.member.remove`             | procedure | admin/self    | Remove a member                                                   |

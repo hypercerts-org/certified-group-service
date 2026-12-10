@@ -1,0 +1,230 @@
+import { describe, it, expect, beforeEach } from 'vitest'
+import request from 'supertest'
+import type { Express } from 'express'
+import type { Kysely } from 'kysely'
+import { XRPCError } from '@atproto/xrpc'
+import {
+  createTestContext,
+  createTestApp,
+  seedMember,
+  seedAuthorship,
+} from './helpers/mock-server.js'
+import applyWrites from '../src/api/repo/applyWrites.js'
+import type { AppContext } from '../src/context.js'
+import type { GroupDatabase } from '../src/db/schema.js'
+
+const GROUP = 'did:plc:testgroup'
+const CALLER = 'did:plc:testuser' // the default mock auth caller
+const OTHER = 'did:plc:other'
+const POST = 'app.bsky.feed.post'
+const CID = 'bafyreibdrw2ps37hvyuahejlzuhe3zqcy4hpf7ark2fuyffglaqpr3ekxu'
+const record = { $type: POST, text: 'hi', createdAt: '2026-01-01T00:00:00Z' }
+const uri = (rkey: string, collection = POST) => `at://${GROUP}/${collection}/${rkey}`
+
+const create = (rkey?: string, collection = POST) => ({
+  $type: 'app.certified.group.repo.applyWrites#create',
+  collection,
+  ...(rkey ? { rkey } : {}),
+  value: record,
+})
+const update = (rkey: string, collection = POST) => ({
+  $type: 'app.certified.group.repo.applyWrites#update',
+  collection,
+  rkey,
+  value: record,
+})
+const del = (rkey: string) => ({
+  $type: 'app.certified.group.repo.applyWrites#delete',
+  collection: POST,
+  rkey,
+})
+
+type PdsWrite = { $type: string; collection: string; rkey?: string }
+
+/** An AuthVerifier mock that authenticates every call as an API key with these scopes. */
+function apiKeyAuth(scopes: string[]) {
+  return {
+    resolveRepoToGroup: async () => GROUP,
+    xrpcAuth: () => async () => ({
+      credentials: {
+        callerDid: CALLER,
+        groupDid: GROUP,
+        legacyAud: false,
+        authKind: 'apiKey' as const,
+        scopes,
+        apiKeyRef: 'ref1',
+      },
+    }),
+  } as unknown as AppContext['authVerifier']
+}
+
+describe('applyWrites', () => {
+  let ctx: AppContext
+  let groupDb: Kysely<GroupDatabase>
+  let app: Express
+  let forwarded: { repo: string; writes: PdsWrite[]; swapCommit?: string } | undefined
+  let pdsError: Error | undefined
+
+  beforeEach(async () => {
+    forwarded = undefined
+    pdsError = undefined
+    const test = await createTestContext()
+    ctx = test.ctx
+    groupDb = test.groupDb
+    await seedMember(groupDb, CALLER, 'member')
+    // A PDS that records the batch and answers with one result per write.
+    ctx.pdsAgents = {
+      withAgent: async (_did: string, fn: (a: unknown) => unknown) =>
+        fn({
+          com: {
+            atproto: {
+              repo: {
+                applyWrites: async (input: NonNullable<typeof forwarded>) => {
+                  forwarded = input
+                  if (pdsError) throw pdsError
+                  return {
+                    data: {
+                      commit: { cid: CID, rev: '3kabc' },
+                      results: input.writes.map((w, i) =>
+                        w.$type.endsWith('#delete')
+                          ? { $type: 'com.atproto.repo.applyWrites#deleteResult' }
+                          : {
+                              $type: `com.atproto.repo.applyWrites#${w.$type.split('#')[1]}Result`,
+                              uri: uri(w.rkey ?? `auto${i}`, w.collection),
+                              cid: CID,
+                            },
+                      ),
+                    },
+                  }
+                },
+              },
+            },
+          },
+        }),
+    } as never
+    app = createTestApp(ctx, (s, c) => applyWrites(s, c))
+  })
+
+  const post = (body: object, nsid = 'app.certified.group.repo.applyWrites') =>
+    request(app)
+      .post(`/xrpc/${nsid}`)
+      .send({ repo: GROUP, ...body })
+
+  const authors = () =>
+    groupDb.selectFrom('group_record_authors').select(['record_uri', 'author_did']).execute()
+
+  it('forwards the batch to the PDS and records authorship and audit for each write', async () => {
+    const res = await post({ writes: [create('a'), create()], swapCommit: CID })
+
+    expect(res.status).toBe(200)
+    expect(res.body.results).toHaveLength(2)
+    expect(forwarded).toEqual({
+      repo: GROUP,
+      swapCommit: CID,
+      writes: [
+        {
+          $type: 'com.atproto.repo.applyWrites#create',
+          collection: POST,
+          rkey: 'a',
+          value: record,
+        },
+        { $type: 'com.atproto.repo.applyWrites#create', collection: POST, value: record },
+      ],
+    })
+    // The second create's key was assigned by the PDS; its URI comes from the result.
+    expect(await authors()).toEqual(
+      expect.arrayContaining([
+        { record_uri: uri('a'), author_did: CALLER },
+        { record_uri: uri('auto1'), author_did: CALLER },
+      ]),
+    )
+    const audit = await groupDb.selectFrom('group_audit_log').selectAll().execute()
+    expect(audit.filter((e) => e.result === 'permitted')).toHaveLength(2)
+  })
+
+  it('accepts the com.atproto.repo.applyWrites alias with com.atproto $types', async () => {
+    const res = await post(
+      { writes: [{ ...create('a'), $type: 'com.atproto.repo.applyWrites#create' }] },
+      'com.atproto.repo.applyWrites',
+    )
+    expect(res.status).toBe(200)
+    expect(forwarded?.writes).toHaveLength(1)
+  })
+
+  it('lets a member update and delete records they wrote', async () => {
+    await seedAuthorship(groupDb, uri('mine'), CALLER, POST)
+    await seedAuthorship(groupDb, uri('gone'), CALLER, POST)
+
+    const res = await post({ writes: [update('mine'), del('gone')] })
+
+    expect(res.status).toBe(200)
+    expect(await authors()).toEqual([{ record_uri: uri('mine'), author_did: CALLER }])
+  })
+
+  it('refuses the whole batch when one write is not allowed, and sends nothing', async () => {
+    await seedAuthorship(groupDb, uri('theirs'), OTHER, POST)
+
+    const res = await post({ writes: [create('a'), update('theirs')] })
+
+    expect(res.status).toBe(403)
+    expect(forwarded).toBeUndefined()
+    expect(await authors()).toEqual([{ record_uri: uri('theirs'), author_did: OTHER }])
+    const denied = await groupDb
+      .selectFrom('group_audit_log')
+      .selectAll()
+      .where('result', '=', 'denied')
+      .execute()
+    expect(denied).toHaveLength(1)
+    expect(denied[0].action).toBe('putAnyRecord')
+  })
+
+  it.each([
+    ['update', update('untracked')],
+    ['delete', del('untracked')],
+  ])('requires admin to %s a record with no recorded author', async (_label, write) => {
+    expect((await post({ writes: [write] })).status).toBe(403)
+
+    await groupDb.updateTable('group_members').set({ role: 'admin' }).execute()
+    expect((await post({ writes: [write] })).status).toBe(200)
+  })
+
+  it('requires admin to update the group profile and records no authorship for it', async () => {
+    const profile = update('self', 'app.bsky.actor.profile')
+    expect((await post({ writes: [profile] })).status).toBe(403)
+
+    await groupDb.updateTable('group_members').set({ role: 'admin' }).execute()
+    expect((await post({ writes: [profile] })).status).toBe(200)
+    expect(await authors()).toEqual([])
+  })
+
+  it('checks API key scopes per write: one uncovered collection refuses the batch', async () => {
+    ctx.authVerifier = apiKeyAuth([`repo:${POST}?action=create`])
+    app = createTestApp(ctx, (s, c) => applyWrites(s, c))
+
+    expect((await post({ writes: [create('a')] })).status).toBe(200)
+    forwarded = undefined
+    const res = await post({ writes: [create('b'), create('c', 'app.bsky.feed.like')] })
+    expect(res.status).toBe(403)
+    expect(forwarded).toBeUndefined()
+  })
+
+  it('forwards a PDS 4xx (such as InvalidSwap) and records nothing', async () => {
+    pdsError = new XRPCError(400, 'InvalidSwap', 'Commit was at a different CID')
+
+    const res = await post({ writes: [create('a')], swapCommit: CID })
+
+    expect(res.status).toBe(400)
+    expect(await authors()).toEqual([])
+  })
+
+  it.each([
+    ['an empty batch', { writes: [] }],
+    ['more than 200 writes', { writes: Array.from({ length: 201 }, (_, i) => create(`k${i}`)) }],
+    ['an unknown write type', { writes: [{ ...create('a'), $type: 'x#upsert' }] }],
+    ['an update without rkey', { writes: [{ ...update('a'), rkey: undefined }] }],
+  ])('rejects %s with 400 before reaching the PDS', async (_label, body) => {
+    const res = await post(body, 'com.atproto.repo.applyWrites')
+    expect(res.status).toBe(400)
+    expect(forwarded).toBeUndefined()
+  })
+})

@@ -423,6 +423,83 @@ curl -X POST https://group-service.example.com/xrpc/com.atproto.repo.deleteRecor
 
 ---
 
+### `POST /xrpc/com.atproto.repo.applyWrites`
+
+Alias: `POST /xrpc/app.certified.group.repo.applyWrites`
+
+Apply up to 200 creates, updates and deletes to the group's repository in one commit. Either every write succeeds or none does, so a multi-record change (for example a project with its first activity) cannot leave half its records behind.
+
+**Required role:** each write needs the same role as the matching single-record call, checked before anything is sent to the PDS. If any write is refused, the whole batch is refused with `403` and nothing is written.
+
+| Write                                                  | Operation           | Required role |
+| ------------------------------------------------------ | ------------------- | ------------- |
+| `#create`                                              | `createRecord`      | member        |
+| `#update` of a record you authored                     | `putOwnRecord`      | member        |
+| `#update` of any other record                          | `putAnyRecord`      | admin         |
+| `#update` of `app.bsky.actor.profile` with rkey `self` | `putRecord:profile` | admin         |
+| `#delete` of a record you authored                     | `deleteOwnRecord`   | member        |
+| `#delete` of any other record                          | `deleteAnyRecord`   | admin         |
+
+An API key needs a matching `repo:<collection>?action=create|update|delete` scope for every write.
+
+A `#create` fails the batch if a record already exists at its key, and an `#update` fails it if no record exists. Use `#update` only for records that exist.
+
+**Request body:**
+
+```json
+{
+  "repo": "did:plc:group123",
+  "writes": [
+    {
+      "$type": "app.certified.group.repo.applyWrites#create",
+      "collection": "org.hypercerts.claim.activity",
+      "value": { "$type": "org.hypercerts.claim.activity", "title": "Planting day" }
+    },
+    {
+      "$type": "app.certified.group.repo.applyWrites#update",
+      "collection": "org.hypercerts.claim.project",
+      "rkey": "3abc123",
+      "value": { "$type": "org.hypercerts.claim.project", "title": "Reforestation" }
+    }
+  ]
+}
+```
+
+On the `com.atproto.repo.applyWrites` alias, use the standard `$type` values (`com.atproto.repo.applyWrites#create` and so on). Optional `validate` (boolean) and `swapCommit` (CID) work as on the PDS.
+
+**Response (200):** the PDS response, with one result per write in order.
+
+```json
+{
+  "commit": { "cid": "bafyrei...", "rev": "3kabc..." },
+  "results": [
+    {
+      "$type": "com.atproto.repo.applyWrites#createResult",
+      "uri": "at://did:plc:group123/org.hypercerts.claim.activity/3kxyz",
+      "cid": "bafyrei..."
+    },
+    {
+      "$type": "com.atproto.repo.applyWrites#updateResult",
+      "uri": "at://did:plc:group123/org.hypercerts.claim.project/3abc123",
+      "cid": "bafyrei..."
+    }
+  ]
+}
+```
+
+**Errors:**
+
+| Code | Name                   | Description                                                                        |
+| ---- | ---------------------- | ---------------------------------------------------------------------------------- |
+| 400  | InvalidRequest         | Empty batch, more than 200 writes, or a malformed write                            |
+| 400  | InvalidSwap            | `swapCommit` check failed (stale CID); nothing written                             |
+| 400  | InvalidRequest         | The PDS refused a write (for example a create at an existing key); nothing written |
+| 401  | AuthenticationRequired | Missing or invalid JWT                                                             |
+| 401  | Unknown group          | `repo` names no registered group (or fails to resolve)                             |
+| 403  | Forbidden              | The caller may not perform one of the writes; nothing written                      |
+
+---
+
 ### `POST /xrpc/com.atproto.repo.uploadBlob`
 
 Alias: `POST /xrpc/app.certified.group.repo.uploadBlob`

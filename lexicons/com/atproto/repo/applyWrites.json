@@ -1,0 +1,12 @@
+{
+  "lexicon": 1,
+  "id": "com.atproto.repo.applyWrites",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Proxy: apply a batch of writes to the group repo.",
+      "input": { "encoding": "application/json" },
+      "output": { "encoding": "application/json" }
+    }
+  }
+}
