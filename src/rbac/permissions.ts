@@ -71,8 +71,9 @@ export function canPerform(userRole: Role, operation: Operation): boolean {
 }
 
 /**
- * Collections whose `self` record describes the group itself: its Bluesky
- * profile, its Certified profile and its organization details.
+ * Collections that describe the group itself: its Bluesky profile, its
+ * Certified profile and its organization details. Each lexicon allows only the
+ * key `self`, so no other record in them is legitimate.
  */
 const GROUP_PROFILE_COLLECTIONS = new Set([
   'app.bsky.actor.profile',
@@ -81,10 +82,12 @@ const GROUP_PROFILE_COLLECTIONS = new Set([
 ])
 
 /**
- * Whether a record is one of the group's profile records. Only admins may
- * create, change or delete them (`createRecord:profile`, `putRecord:profile`,
- * `deleteRecord:profile`), whoever wrote them.
+ * Whether a record is in one of the group's profile collections. Only admins
+ * may create, change or delete records there (`createRecord:profile`,
+ * `putRecord:profile`, `deleteRecord:profile`), at any key and whoever wrote
+ * them: a member must not be able to add stray records an indexer could read
+ * as the group's profile.
  */
-export function isGroupProfile(collection: string, rkey: string | undefined): boolean {
-  return rkey === 'self' && GROUP_PROFILE_COLLECTIONS.has(collection)
+export function isGroupProfile(collection: string): boolean {
+  return GROUP_PROFILE_COLLECTIONS.has(collection)
 }

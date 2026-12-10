@@ -129,7 +129,7 @@ async function operationFor(
   callerDid: string,
   write: Write,
 ): Promise<Operation> {
-  if (isGroupProfile(write.collection, write.rkey)) {
+  if (isGroupProfile(write.collection)) {
     return PROFILE_OPERATION[write.action]
   }
   if (write.action === 'create') return 'createRecord'
@@ -216,7 +216,7 @@ export default function (server: Server, ctx: AppContext) {
           if (uri === undefined) continue
           if (write.action === 'delete') {
             await trx.deleteFrom('group_record_authors').where('record_uri', '=', uri).execute()
-          } else if (!isGroupProfile(write.collection, write.rkey)) {
+          } else if (!isGroupProfile(write.collection)) {
             // Profile records get no authorship row, as in createRecord and putRecord.
             await trx
               .insertInto('group_record_authors')

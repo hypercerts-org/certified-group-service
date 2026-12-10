@@ -44,14 +44,12 @@ function apiKeyAuth(scopes: string[]) {
 }
 
 describe('isGroupProfile', () => {
-  it.each(PROFILES)('matches %s with rkey self only', (collection) => {
-    expect(isGroupProfile(collection, 'self')).toBe(true)
-    expect(isGroupProfile(collection, '3kabc')).toBe(false)
-    expect(isGroupProfile(collection, undefined)).toBe(false)
+  it.each(PROFILES)('matches %s', (collection) => {
+    expect(isGroupProfile(collection)).toBe(true)
   })
 
   it('does not match other collections', () => {
-    expect(isGroupProfile('app.bsky.feed.post', 'self')).toBe(false)
+    expect(isGroupProfile('app.bsky.feed.post')).toBe(false)
   })
 })
 
@@ -214,16 +212,23 @@ describe.each(PROFILES)('the group profile record %s', (collection) => {
     expect((await call(method, requests()[method])).status).toBe(200)
   })
 
-  it('treats a record at another key in the same collection as an ordinary record', async () => {
+  it.each([
+    ['another key', { rkey: '3kabc' }],
+    ['no key (server-assigned)', {}],
+  ])('refuses a member creating a record at %s in the collection', async (_label, key) => {
+    const res = await call('createRecord', { collection, ...key, record: record(collection) })
+    expect(res.status).toBe(403)
+    expect(forwarded).toBe(false)
+  })
+
+  it('lets an admin write at another key, still without an author entry', async () => {
+    await groupDb.updateTable('group_members').set({ role: 'admin' }).execute()
     const res = await call('createRecord', {
       collection,
       rkey: '3kabc',
       record: record(collection),
     })
     expect(res.status).toBe(200)
-    const authors = await groupDb.selectFrom('group_record_authors').selectAll().execute()
-    expect(authors.map((a) => a.record_uri)).toEqual([uriOf(collection, '3kabc')])
-    const audit = await groupDb.selectFrom('group_audit_log').select('action').execute()
-    expect(audit.map((a) => a.action)).toEqual(['createRecord'])
+    expect(await groupDb.selectFrom('group_record_authors').selectAll().execute()).toEqual([])
   })
 })

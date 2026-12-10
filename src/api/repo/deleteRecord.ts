@@ -25,7 +25,7 @@ export default function (server: Server, ctx: AppContext) {
       const groupDb = ctx.groupDbs.get(groupDid)
       const recordUri = `at://${groupDid}/${input.collection}/${input.rkey}`
       // The group's profile records are admin-only whoever wrote them.
-      const operation: Operation = isGroupProfile(input.collection, input.rkey)
+      const operation: Operation = isGroupProfile(input.collection)
         ? 'deleteRecord:profile'
         : (await ctx.rbac.isAuthor(groupDb, recordUri, callerDid))
           ? 'deleteOwnRecord'

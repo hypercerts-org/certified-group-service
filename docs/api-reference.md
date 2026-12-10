@@ -240,7 +240,7 @@ Create a new record in the group's repository.
 | Creating any other record                   | `createRecord`         | member        |
 | Creating one of the group's profile records | `createRecord:profile` | admin         |
 
-The group's profile records are `app.bsky.actor.profile`, `app.certified.actor.profile` and `app.certified.actor.organization`, each with rkey `self`. Only admins may create, change or delete them, whoever created them, and they get no authorship entry.
+The group's profile records are the records in `app.bsky.actor.profile`, `app.certified.actor.profile` and `app.certified.actor.organization`. Their lexicons allow only the key `self`; the rule applies at any key, so members cannot add stray records to these collections. Only admins may create, change or delete them, whoever created them, and they get no authorship entry.
 
 The target group is named by the `repo` body field (a handle or DID), with JWT `aud` = service DID. The legacy `aud` = group DID form (no `repo`) still works but is deprecated; see [Targeting a group](#targeting-a-group).
 
