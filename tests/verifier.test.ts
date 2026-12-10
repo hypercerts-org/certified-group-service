@@ -210,6 +210,7 @@ describe('AuthVerifier', () => {
     const now = Math.floor(Date.now() / 1000)
     fakeVerifyJwt.mockResolvedValue({
       iss: 'did:plc:caller',
+      aud: SERVICE_DID,
       jti: 'jti-reg-long',
       iat: now,
       exp: now + NONCE_TTL_SECONDS + 60,
@@ -223,6 +224,7 @@ describe('AuthVerifier', () => {
   it('rejects missing iat in verifyServiceAuth', async () => {
     fakeVerifyJwt.mockResolvedValue({
       iss: 'did:plc:caller',
+      aud: SERVICE_DID,
       jti: 'jti-reg-no-iat',
       exp: Math.floor(Date.now() / 1000) + 60,
     })
@@ -655,14 +657,60 @@ describe('verifyServiceAuth', () => {
     expect(result).toEqual({ iss: 'did:plc:caller' })
   })
 
-  it('passes serviceDid as audience to verifyJwt', async () => {
+  it('checks aud itself rather than via verifyJwt (passes null audience)', async () => {
     const req = makeReq(
       { authorization: 'Bearer jwt' },
       '/xrpc/app.certified.groups.membership.list',
     )
     await verifier.verifyServiceAuth(req)
     expect(fakeVerifyJwt).toHaveBeenCalled()
-    expect(fakeVerifyJwt.mock.calls[0][1]).toBe(SERVICE_DID)
+    expect(fakeVerifyJwt.mock.calls[0][1]).toBeNull()
+  })
+
+  // --- aud: bare service DID or service DID + our own service-id fragment ---
+
+  /** Make verifyJwt return a valid payload with the given aud. */
+  function mockAud(aud: string | undefined, jti = 'jti-aud') {
+    const now = Math.floor(Date.now() / 1000)
+    fakeVerifyJwt.mockResolvedValueOnce({
+      iss: 'did:plc:caller',
+      aud,
+      jti,
+      iat: now,
+      exp: now + 60,
+    })
+  }
+  const svcReq = () =>
+    makeReq({ authorization: 'Bearer jwt' }, '/xrpc/app.certified.groups.membership.list')
+
+  it('accepts aud = bare service DID', async () => {
+    mockAud(SERVICE_DID)
+    await expect(verifier.verifyServiceAuth(svcReq())).resolves.toEqual({ iss: 'did:plc:caller' })
+  })
+
+  it('accepts aud = service DID + #certified_group_service', async () => {
+    mockAud(`${SERVICE_DID}#certified_group_service`)
+    await expect(verifier.verifyServiceAuth(svcReq())).resolves.toEqual({ iss: 'did:plc:caller' })
+  })
+
+  it('rejects aud carrying a different service fragment, as BadJwtAudience', async () => {
+    mockAud(`${SERVICE_DID}#some_other_service`)
+    await expect(verifier.verifyServiceAuth(svcReq())).rejects.toMatchObject({
+      message: 'jwt audience does not match service did',
+      customErrorName: 'BadJwtAudience',
+    })
+    // Rejected before the jti is consumed, so the nonce is still unused.
+    expect(await nonceCache.checkAndStore('jti-aud')).toBe(true)
+  })
+
+  it.each([
+    ['another DID', 'did:web:other.example.com'],
+    ['a missing aud', undefined],
+  ])('rejects %s', async (_label, aud) => {
+    mockAud(aud)
+    await expect(verifier.verifyServiceAuth(svcReq())).rejects.toThrow(
+      'jwt audience does not match service did',
+    )
   })
 
   it('passes parsed NSID to verifyJwt', async () => {

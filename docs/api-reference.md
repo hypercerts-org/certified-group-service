@@ -963,7 +963,7 @@ Request body: `{ "repo": "did:plc:group123", "keyRef": "ab12cd34" }`. Response: 
 
 ## Cross-group queries
 
-These endpoints operate at the service level rather than on a single group. The JWT `aud` must be the **service DID** (not a group DID), and `lxm` must match the endpoint's NSID.
+These endpoints operate at the service level rather than on a single group. The JWT `aud` must be the **service DID** (not a group DID), and `lxm` must match the endpoint's NSID. As on group-scoped methods, `aud` may be the bare service DID (`did:web:<host>`) or carry the service-id fragment (`did:web:<host>#certified_group_service`); any other fragment is rejected.
 
 **Discovering the service DID:** The service DID is published at the `/.well-known/did.json` endpoint. Resolve it once and cache it for the lifetime of your session.
 
