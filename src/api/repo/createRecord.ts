@@ -36,7 +36,7 @@ export default function (server: Server, ctx: AppContext) {
         groupDb,
         callerDid,
         operation,
-        { collection: input.collection },
+        { collection: input.collection, rkey: input.rkey },
         auth.credentials,
       )
 
