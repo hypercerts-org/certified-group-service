@@ -235,9 +235,9 @@ export class AuthVerifier {
     const jwtStr = authHeader.slice(7)
     const nsid = this.parseReqNsidFn(req)
 
-    // verifyJwt checks: aud, lxm, exp, signature against DID doc.
-    // Pass null for aud — we check it ourselves: the new path requires
-    // aud === serviceDid, the legacy path repurposes aud as the group DID.
+    // verifyJwt checks lxm, exp and the signature against the DID doc. Pass null
+    // for aud — we check it ourselves: the new path requires aud to name this
+    // service (audMatchesService), the legacy path repurposes aud as the group DID.
     let payload
     try {
       payload = await this.verifyJwtFn(
@@ -462,8 +462,8 @@ export class AuthVerifier {
   /**
    * Verify a service auth JWT for service-level (cross-group) endpoints.
    * Audience must be this service's DID rather than a specific group DID: the
-   * bare DID or the DID with our service-id fragment (see `audMatchesService`),
-   * the same rule as group-scoped methods.
+   * bare DID or the DID with our service-id fragment, checked by the same
+   * `audMatchesService` as group-scoped methods.
    */
   async verifyServiceAuth(req: Request): Promise<{ iss: string }> {
     const authHeader = req.headers.authorization

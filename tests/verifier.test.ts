@@ -699,14 +699,15 @@ describe('verifyServiceAuth', () => {
       message: 'jwt audience does not match service did',
       customErrorName: 'BadJwtAudience',
     })
+    // Rejected before the jti is consumed, so the nonce is still unused.
+    expect(await nonceCache.checkAndStore('jti-aud')).toBe(true)
   })
 
-  it('rejects aud naming another DID or missing', async () => {
-    mockAud('did:web:other.example.com', 'jti-other')
-    await expect(verifier.verifyServiceAuth(svcReq())).rejects.toThrow(
-      'jwt audience does not match service did',
-    )
-    mockAud(undefined, 'jti-missing')
+  it.each([
+    ['another DID', 'did:web:other.example.com'],
+    ['a missing aud', undefined],
+  ])('rejects %s', async (_label, aud) => {
+    mockAud(aud)
     await expect(verifier.verifyServiceAuth(svcReq())).rejects.toThrow(
       'jwt audience does not match service did',
     )
