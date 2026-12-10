@@ -94,6 +94,13 @@ function toPdsWrite(write: Write): PdsWrite {
   }
 }
 
+/** The operation for each action on one of the group's profile records. */
+const PROFILE_OPERATION = {
+  create: 'createRecord:profile',
+  update: 'putRecord:profile',
+  delete: 'deleteRecord:profile',
+} as const satisfies Record<Write['action'], Operation>
+
 /**
  * The RBAC operation a write needs: the same rule as the single-record methods.
  *
@@ -105,12 +112,6 @@ function toPdsWrite(write: Write): PdsWrite {
  *   is not known to have written the record, so it needs `putAnyRecord`.
  * - delete: own/any by recorded authorship, as deleteRecord.
  */
-const PROFILE_OPERATION = {
-  create: 'createRecord:profile',
-  update: 'putRecord:profile',
-  delete: 'deleteRecord:profile',
-} as const satisfies Record<Write['action'], Operation>
-
 async function operationFor(
   ctx: AppContext,
   groupDb: Kysely<GroupDatabase>,

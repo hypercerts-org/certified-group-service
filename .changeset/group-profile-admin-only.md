@@ -2,7 +2,7 @@
 'group-service': minor
 ---
 
-Only admins can create, change or delete a group's profile and organization details.
+Breaking: only admins can create, change or delete a group's profile and organization details.
 
 **Affects:** End users, Client app developers
 
@@ -13,3 +13,4 @@ Only admins can create, change or delete a group's profile and organization deta
 - Creating, updating or deleting one of them now requires admin through `createRecord`, `putRecord`, `deleteRecord` and `app.certified.group.repo.applyWrites`, whoever created it. A member gets `403`. Updating `app.bsky.actor.profile` was already admin-only.
 - New RBAC operations `createRecord:profile` and `deleteRecord:profile` appear in the audit log next to `putRecord:profile`. API keys need the matching `repo:<collection>?action=create`, `update` or `delete` scope.
 - These records no longer get an authorship entry when created. Records at any other rkey in these collections follow the normal rules.
+- An admin API key that creates one of the two certified records with `putRecord` now needs `update` scope, as the Bluesky profile already did; through `createRecord` or `applyWrites` it needs `create`.

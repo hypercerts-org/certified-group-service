@@ -67,9 +67,10 @@ describe.each(PROFILES)('the group profile record %s', (collection) => {
     ctx = test.ctx
     groupDb = test.groupDb
     await seedMember(groupDb, CALLER, 'member')
-    const written = async () => {
+    // A PDS that answers with the URI of the key it was asked to write.
+    const written = async (input: { rkey?: string }) => {
       forwarded = true
-      return { data: { uri: uriOf(collection), cid: 'bafytest' } }
+      return { data: { uri: uriOf(collection, input.rkey), cid: 'bafytest' } }
     }
     ctx.pdsAgents = {
       withAgent: async (_did: string, fn: (a: unknown) => unknown) =>
@@ -83,9 +84,18 @@ describe.each(PROFILES)('the group profile record %s', (collection) => {
                   forwarded = true
                   return { data: {} }
                 },
-                applyWrites: async () => {
+                applyWrites: async (input: { writes: { $type: string; rkey?: string }[] }) => {
                   forwarded = true
-                  return { data: { results: [] } }
+                  const results = input.writes.map((w) =>
+                    w.$type.endsWith('#delete')
+                      ? { $type: 'com.atproto.repo.applyWrites#deleteResult' }
+                      : {
+                          $type: `${w.$type}Result`,
+                          uri: uriOf(collection, w.rkey),
+                          cid: 'bafytest',
+                        },
+                  )
+                  return { data: { results } }
                 },
               },
             },
@@ -105,30 +115,39 @@ describe.each(PROFILES)('the group profile record %s', (collection) => {
       .post(`/xrpc/app.certified.group.repo.${method}`)
       .send({ repo: GROUP, ...body })
 
+  const batch = (action: 'create' | 'update' | 'delete') => ({
+    writes: [
+      {
+        $type: `app.certified.group.repo.applyWrites#${action}`,
+        collection,
+        rkey: 'self',
+        ...(action === 'delete' ? {} : { value: record(collection) }),
+      },
+    ],
+  })
+
   const requests = () => ({
     createRecord: { collection, rkey: 'self', record: record(collection) },
     putRecord: { collection, rkey: 'self', record: record(collection) },
     deleteRecord: { collection, rkey: 'self' },
-    applyWrites: {
-      writes: [
-        {
-          $type: 'app.certified.group.repo.applyWrites#create',
-          collection,
-          rkey: 'self',
-          value: record(collection),
-        },
-      ],
-    },
+    'applyWrites#create': batch('create'),
+    'applyWrites#update': batch('update'),
+    'applyWrites#delete': batch('delete'),
   })
+  const methodOf = (key: string) => key.split('#')[0]
 
-  it.each(['createRecord', 'putRecord', 'deleteRecord', 'applyWrites'] as const)(
-    'refuses a member on %s and sends nothing',
-    async (method) => {
-      const res = await call(method, requests()[method])
-      expect(res.status).toBe(403)
-      expect(forwarded).toBe(false)
-    },
-  )
+  it.each([
+    'createRecord',
+    'putRecord',
+    'deleteRecord',
+    'applyWrites#create',
+    'applyWrites#update',
+    'applyWrites#delete',
+  ] as const)('refuses a member on %s and sends nothing', async (method) => {
+    const res = await call(methodOf(method), requests()[method])
+    expect(res.status).toBe(403)
+    expect(forwarded).toBe(false)
+  })
 
   it('refuses a member even when they are recorded as its author', async () => {
     // A member could create these before the rule covered them.
@@ -137,10 +156,17 @@ describe.each(PROFILES)('the group profile record %s', (collection) => {
     expect((await call('deleteRecord', requests().deleteRecord)).status).toBe(403)
   })
 
-  it('lets an admin create, change and delete it, and records no author', async () => {
+  it('lets an admin create, change and delete it on every method, and records no author', async () => {
     await groupDb.updateTable('group_members').set({ role: 'admin' }).execute()
-    for (const method of ['createRecord', 'putRecord', 'deleteRecord'] as const) {
-      expect((await call(method, requests()[method])).status).toBe(200)
+    for (const method of [
+      'createRecord',
+      'putRecord',
+      'deleteRecord',
+      'applyWrites#create',
+      'applyWrites#update',
+      'applyWrites#delete',
+    ] as const) {
+      expect((await call(methodOf(method), requests()[method])).status).toBe(200)
     }
     const authors = await groupDb.selectFrom('group_record_authors').selectAll().execute()
     expect(authors).toEqual([])
@@ -158,15 +184,22 @@ describe.each(PROFILES)('the group profile record %s', (collection) => {
     expect(actions.map((a) => a.action)).toEqual(['createRecord:profile', 'deleteRecord:profile'])
   })
 
-  it('needs the matching repo: action scope on an admin API key', async () => {
+  it.each([
+    ['createRecord', 'create'],
+    ['deleteRecord', 'delete'],
+  ] as const)('on %s, an admin API key needs exactly the %s scope', async (method, action) => {
     await groupDb.updateTable('group_members').set({ role: 'admin' }).execute()
-    ctx.authVerifier = apiKeyAuth([`repo:${collection}?action=update`])
-    app = createTestApp(ctx, (s, c) => {
-      createRecord(s, c)
-      deleteRecord(s, c)
-    })
-    expect((await call('createRecord', requests().createRecord)).status).toBe(403)
-    expect((await call('deleteRecord', requests().deleteRecord)).status).toBe(403)
+    const withScope = (scope: string) => {
+      ctx.authVerifier = apiKeyAuth([`repo:${collection}?action=${scope}`])
+      app = createTestApp(ctx, (s, c) => {
+        createRecord(s, c)
+        deleteRecord(s, c)
+      })
+    }
+    withScope('update')
+    expect((await call(method, requests()[method])).status).toBe(403)
+    withScope(action)
+    expect((await call(method, requests()[method])).status).toBe(200)
   })
 
   it('treats a record at another key in the same collection as an ordinary record', async () => {
@@ -176,5 +209,9 @@ describe.each(PROFILES)('the group profile record %s', (collection) => {
       record: record(collection),
     })
     expect(res.status).toBe(200)
+    const authors = await groupDb.selectFrom('group_record_authors').selectAll().execute()
+    expect(authors.map((a) => a.record_uri)).toEqual([uriOf(collection, '3kabc')])
+    const audit = await groupDb.selectFrom('group_audit_log').select('action').execute()
+    expect(audit.map((a) => a.action)).toEqual(['createRecord'])
   })
 })

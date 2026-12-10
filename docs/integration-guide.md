@@ -391,9 +391,11 @@ All write operations go through the group service, which enforces RBAC and logs 
 ### createRecord
 
 **NSID:** `app.certified.group.repo.createRecord`
-**Required role:** member
+**Required role:** member; admin for the group's profile records
 
-Creates a new record in the group's repository. Tracks the caller as author (used for delete permissions later).
+Creates a new record in the group's repository. Tracks the caller as author (used for edit and delete permissions later).
+
+The group's profile records are `app.bsky.actor.profile`, `app.certified.actor.profile` and `app.certified.actor.organization`, each with rkey `self`. Only admins may create, edit or delete them, whoever created them, and they get no author entry.
 
 ### putRecord
 
@@ -429,7 +431,7 @@ await groupAgent.call(
 ### deleteRecord
 
 **NSID:** `app.certified.group.repo.deleteRecord`
-**Required role:** member (own records), admin (any record)
+**Required role:** member (own records), admin (any record, and the group's profile records)
 
 ```typescript
 await groupAgent.call(
@@ -583,7 +585,7 @@ All error responses follow this shape:
 | ----------------------------------------------- | --------- | ------------- | ----------------------------------------------------------------- |
 | `app.certified.group.register`                  | procedure | service auth  | Register a new group (non-proxied call)                           |
 | `app.certified.group.import`                    | procedure | service auth  | Import an existing account as a group (direct)                    |
-| `app.certified.group.repo.createRecord`         | procedure | member        | Create a record                                                   |
+| `app.certified.group.repo.createRecord`         | procedure | member/admin  | Create a record                                                   |
 | `app.certified.group.repo.putRecord`            | procedure | member/admin  | Update or create a record                                         |
 | `app.certified.group.repo.deleteRecord`         | procedure | member/admin  | Delete a record                                                   |
 | `app.certified.group.repo.applyWrites`          | procedure | member/admin  | Apply several creates, updates and deletes atomically             |
