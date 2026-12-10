@@ -30,11 +30,29 @@ function isObject(v: unknown): v is RecordValue {
   return typeof v === 'object' && v !== null && !Array.isArray(v)
 }
 
+const APP_NSID = 'app.certified.group.repo.applyWrites'
+const COM_NSID = 'com.atproto.repo.applyWrites'
+
 /** The lexicons a write's `$type` may come from: ours, or the com.atproto alias. */
-const WRITE_TYPE_PREFIXES = [
-  'app.certified.group.repo.applyWrites#',
-  'com.atproto.repo.applyWrites#',
-]
+const WRITE_TYPE_PREFIXES = [`${APP_NSID}#`, `${COM_NSID}#`]
+
+/**
+ * The PDS labels each result `com.atproto.repo.applyWrites#createResult` (etc.).
+ * A client of our lexicon checks results against
+ * `app.certified.group.repo.applyWrites#createResult` and would reject the
+ * response, after the PDS had already committed the batch. So answer each
+ * method in its own lexicon's names: relabel on ours, pass through on the alias.
+ */
+function resultsLabelledFor(nsid: string, data: ComAtprotoRepoApplyWrites.OutputSchema) {
+  if (nsid === COM_NSID || !data.results) return data
+  return {
+    ...data,
+    results: data.results.map((result) => ({
+      ...result,
+      $type: result.$type.replace(`${COM_NSID}#`, `${nsid}#`),
+    })),
+  }
+}
 
 /**
  * Read one write from the request body. Callers of the app.certified lexicon
@@ -116,7 +134,7 @@ async function operationFor(
 }
 
 export default function (server: Server, ctx: AppContext) {
-  const config: AuthedMethodConfig = {
+  const configFor = (nsid: string): AuthedMethodConfig => ({
     handler: async ({ auth, input: xrpcInput }) => {
       const { callerDid } = auth.credentials
       const input = xrpcInput?.body as {
@@ -202,9 +220,9 @@ export default function (server: Server, ctx: AppContext) {
         }
       })
 
-      return jsonResponse(response.data)
+      return jsonResponse(resultsLabelledFor(nsid, response.data))
     },
-  }
-  registerAuthedMethod(server, 'app.certified.group.repo.applyWrites', ctx, config)
-  registerAuthedMethod(server, 'com.atproto.repo.applyWrites', ctx, config)
+  })
+  registerAuthedMethod(server, APP_NSID, ctx, configFor(APP_NSID))
+  registerAuthedMethod(server, COM_NSID, ctx, configFor(COM_NSID))
 }

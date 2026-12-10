@@ -12,12 +12,14 @@ import {
 import applyWrites from '../src/api/repo/applyWrites.js'
 import type { AppContext } from '../src/context.js'
 import type { GroupDatabase } from '../src/db/schema.js'
+import { app as cgsClient } from '../packages/certified-group-service/src/index.js'
 
 const GROUP = 'did:plc:testgroup'
 const CALLER = 'did:plc:testuser' // the default mock auth caller
 const OTHER = 'did:plc:other'
 const POST = 'app.bsky.feed.post'
 const CID = 'bafyreibdrw2ps37hvyuahejlzuhe3zqcy4hpf7ark2fuyffglaqpr3ekxu'
+const REV = '3kabcdefghi22'
 const record = { $type: POST, text: 'hi', createdAt: '2026-01-01T00:00:00Z' }
 const uri = (rkey: string, collection = POST) => `at://${GROUP}/${collection}/${rkey}`
 
@@ -84,10 +86,10 @@ describe('applyWrites', () => {
                 applyWrites: async (input: NonNullable<typeof forwarded>) => {
                   forwarded = input
                   if (pdsError) throw pdsError
-                  if (omitResults) return { data: { commit: { cid: CID, rev: '3kabc' } } }
+                  if (omitResults) return { data: { commit: { cid: CID, rev: REV } } }
                   return {
                     data: {
-                      commit: { cid: CID, rev: '3kabc' },
+                      commit: { cid: CID, rev: REV },
                       results: input.writes.map((w, i) =>
                         w.$type.endsWith('#delete')
                           ? { $type: 'com.atproto.repo.applyWrites#deleteResult' }
@@ -147,13 +149,30 @@ describe('applyWrites', () => {
     expect(audit.filter((e) => e.result === 'permitted')).toHaveLength(2)
   })
 
-  it('accepts the com.atproto.repo.applyWrites alias with com.atproto $types', async () => {
+  it('answers in its own lexicon, so the generated client accepts the response', async () => {
+    await seedAuthorship(groupDb, uri('mine'), CALLER, POST)
+    const res = await post({ writes: [create('a'), update('mine'), del('mine')] })
+
+    expect(res.status).toBe(200)
+    // The client package checks every response against this schema. The PDS
+    // labels results com.atproto.repo.applyWrites#…, which it would reject.
+    const parsed = cgsClient.certified.group.repo.applyWrites.main.output.schema.safeParse(res.body)
+    expect(parsed.success).toBe(true)
+    expect(res.body.results.map((r: { $type: string }) => r.$type)).toEqual([
+      'app.certified.group.repo.applyWrites#createResult',
+      'app.certified.group.repo.applyWrites#updateResult',
+      'app.certified.group.repo.applyWrites#deleteResult',
+    ])
+  })
+
+  it('accepts the com.atproto.repo.applyWrites alias and answers in com.atproto names', async () => {
     const res = await post(
       { writes: [{ ...create('a'), $type: 'com.atproto.repo.applyWrites#create' }] },
       'com.atproto.repo.applyWrites',
     )
     expect(res.status).toBe(200)
     expect(forwarded?.writes).toHaveLength(1)
+    expect(res.body.results[0].$type).toBe('com.atproto.repo.applyWrites#createResult')
   })
 
   it('lets a member update and delete records they wrote', async () => {

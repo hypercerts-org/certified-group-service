@@ -467,19 +467,19 @@ A `#create` fails the batch if a record already exists at its key, and an `#upda
 
 On the `com.atproto.repo.applyWrites` alias, use the standard `$type` values (`com.atproto.repo.applyWrites#create` and so on). Optional `validate` (boolean) and `swapCommit` (CID) work as on the PDS.
 
-**Response (200):** the PDS response, with one result per write in order.
+**Response (200):** the PDS response, with one result per write in order. On `app.certified.group.repo.applyWrites` each result's `$type` is in that lexicon (`app.certified.group.repo.applyWrites#createResult` and so on); on the `com.atproto.repo.applyWrites` alias it stays `com.atproto.repo.applyWrites#…`, as the PDS sends it.
 
 ```json
 {
   "commit": { "cid": "bafyrei...", "rev": "3kabc..." },
   "results": [
     {
-      "$type": "com.atproto.repo.applyWrites#createResult",
+      "$type": "app.certified.group.repo.applyWrites#createResult",
       "uri": "at://did:plc:group123/org.hypercerts.claim.activity/3kxyz",
       "cid": "bafyrei..."
     },
     {
-      "$type": "com.atproto.repo.applyWrites#updateResult",
+      "$type": "app.certified.group.repo.applyWrites#updateResult",
       "uri": "at://did:plc:group123/org.hypercerts.claim.project/3abc123",
       "cid": "bafyrei..."
     }
