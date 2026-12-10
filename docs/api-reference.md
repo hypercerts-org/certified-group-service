@@ -385,7 +385,10 @@ Delete a record from the group's repository.
 | ---------------------------------------------------------------- | ---------------------- | ------------- |
 | Deleting a record you authored                                   | `deleteOwnRecord`      | member        |
 | Deleting another member's record                                 | `deleteAnyRecord`      | admin         |
+| Deleting a record that no longer exists                          | `deleteOwnRecord`      | member        |
 | Deleting one of the group's profile records (see `createRecord`) | `deleteRecord:profile` | admin         |
+
+Deleting a record that is already gone succeeds without changing anything, as it does at the PDS, so a retry or double click does not fail. Callers without the member right to delete (or, for API keys, the collection's `delete` scope) are refused first. Admins' deletes go straight to the PDS. When a member deletes a record they did not author, CGS asks the PDS whether it still exists. If it does, deleting it needs `deleteAnyRecord`. If it does not, the call returns success and changes nothing: no delete is sent to the PDS, and CGS's author records are left alone. A failed lookup is returned as other PDS errors are: upstream failures as `502 UpstreamFailure`.
 
 The target group is named by the `repo` body field (a handle or DID), with JWT `aud` = service DID. The legacy `aud` = group DID form (no `repo`) still works but is deprecated; see [Targeting a group](#targeting-a-group).
 
@@ -1179,30 +1182,30 @@ Entries are ordered newest first (`id DESC`). The `detail` field is a JSON objec
 
 Every audited operation produces one of the following `action` strings. Denied operations use the same action value with `"result": "denied"` and an additional `reason` field in `detail`.
 
-| Action                      | Trigger                                                           | `detail` fields                                     |
-| --------------------------- | ----------------------------------------------------------------- | --------------------------------------------------- |
-| `group.register`            | Group created via `app.certified.group.register`                  | `{ handle }`                                        |
-| `group.import`              | Existing account imported via `app.certified.group.import`        | `{ handle }`                                        |
-| `member.add`                | Member added via `member.add`                                     | `{ memberDid, role }`                               |
-| `member.remove`             | Member removed via `member.remove`                                | `{ memberDid }`                                     |
-| `role.set`                  | Role changed via `role.set`                                       | `{ memberDid, previousRole, newRole }`              |
-| `admin.setOwner`            | Owner reassigned via the admin `setOwner` endpoint                | `{ newOwner, previousOwner, addedAsMember, noop? }` |
-| `ownershipTransfer.propose` | Ownership transfer proposed via `ownershipTransfer.propose`       | `{ proposedOwner, expiresAt }`                      |
-| `ownershipTransfer.accept`  | Transfer accepted; ownership moved via `ownershipTransfer.accept` | `{ newOwner, previousOwner }`                       |
-| `ownershipTransfer.cancel`  | Pending transfer cancelled via `ownershipTransfer.cancel`         | `{ proposedOwner, proposedBy }`                     |
-| `ownershipTransfer.status`  | Non-party status probe denied                                     | `{ reason }`                                        |
-| `keys.create`               | API key created                                                   | `{ createdKeyRef, name, scopes }`                   |
-| `keys.delete`               | API key revoked                                                   | `{ revokedKeyRef }`                                 |
-| `keys.list`                 | Unauthorized key-list attempt                                     | `{ reason }`                                        |
-| `createRecord`              | Record created (via `createRecord` or `putRecord` for a new rkey) | `{ collection, rkey }`                              |
-| `putOwnRecord`              | Caller updated a record they authored                             | `{ collection, rkey }`                              |
-| `putAnyRecord`              | Updated another member's record or wrote at an untracked key      | `{ collection, rkey }`                              |
-| `createRecord:profile`      | Group profile record created (see `createRecord`)                 | `{ collection, rkey }`                              |
-| `putRecord:profile`         | Group profile record updated                                      | `{ collection, rkey }`                              |
-| `deleteRecord:profile`      | Group profile record deleted                                      | `{ collection, rkey }`                              |
-| `deleteOwnRecord`           | Caller deleted a record they authored                             | `{ collection, rkey }`                              |
-| `deleteAnyRecord`           | Caller deleted another member's record                            | `{ collection, rkey }`                              |
-| `uploadBlob`                | Blob uploaded via `uploadBlob`                                    | _(none)_                                            |
+| Action                      | Trigger                                                                                   | `detail` fields                                     |
+| --------------------------- | ----------------------------------------------------------------------------------------- | --------------------------------------------------- |
+| `group.register`            | Group created via `app.certified.group.register`                                          | `{ handle }`                                        |
+| `group.import`              | Existing account imported via `app.certified.group.import`                                | `{ handle }`                                        |
+| `member.add`                | Member added via `member.add`                                                             | `{ memberDid, role }`                               |
+| `member.remove`             | Member removed via `member.remove`                                                        | `{ memberDid }`                                     |
+| `role.set`                  | Role changed via `role.set`                                                               | `{ memberDid, previousRole, newRole }`              |
+| `admin.setOwner`            | Owner reassigned via the admin `setOwner` endpoint                                        | `{ newOwner, previousOwner, addedAsMember, noop? }` |
+| `ownershipTransfer.propose` | Ownership transfer proposed via `ownershipTransfer.propose`                               | `{ proposedOwner, expiresAt }`                      |
+| `ownershipTransfer.accept`  | Transfer accepted; ownership moved via `ownershipTransfer.accept`                         | `{ newOwner, previousOwner }`                       |
+| `ownershipTransfer.cancel`  | Pending transfer cancelled via `ownershipTransfer.cancel`                                 | `{ proposedOwner, proposedBy }`                     |
+| `ownershipTransfer.status`  | Non-party status probe denied                                                             | `{ reason }`                                        |
+| `keys.create`               | API key created                                                                           | `{ createdKeyRef, name, scopes }`                   |
+| `keys.delete`               | API key revoked                                                                           | `{ revokedKeyRef }`                                 |
+| `keys.list`                 | Unauthorized key-list attempt                                                             | `{ reason }`                                        |
+| `createRecord`              | Record created (via `createRecord` or `putRecord` for a new rkey)                         | `{ collection, rkey }`                              |
+| `putOwnRecord`              | Caller updated a record they authored                                                     | `{ collection, rkey }`                              |
+| `putAnyRecord`              | Updated another member's record or wrote at an untracked key                              | `{ collection, rkey }`                              |
+| `createRecord:profile`      | Group profile record created (see `createRecord`)                                         | `{ collection, rkey }`                              |
+| `putRecord:profile`         | Group profile record updated                                                              | `{ collection, rkey }`                              |
+| `deleteRecord:profile`      | Group profile record deleted                                                              | `{ collection, rkey }`                              |
+| `deleteOwnRecord`           | Caller deleted a record they authored, or a member's delete found the record already gone | `{ collection, rkey, alreadyDeleted? }`             |
+| `deleteAnyRecord`           | Caller deleted another member's record                                                    | `{ collection, rkey }`                              |
+| `uploadBlob`                | Blob uploaded via `uploadBlob`                                                            | _(none)_                                            |
 
 **Denied entries** include the same `detail` fields as permitted entries, plus a `reason` string explaining why the operation was denied:
 
