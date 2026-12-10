@@ -66,6 +66,13 @@ export async function createTestContext(overrides?: Partial<AppContext>): Promis
                 },
               }),
               deleteRecord: async () => ({ data: {} }),
+              getRecord: async (params: { repo: string; collection: string; rkey: string }) => ({
+                data: {
+                  uri: `at://${params.repo}/${params.collection}/${params.rkey}`,
+                  cid: 'bafytest',
+                  value: {},
+                },
+              }),
               putRecord: async (_input: unknown) => ({
                 data: {
                   uri: 'at://did:plc:testgroup/app.bsky.feed.post/abc123',

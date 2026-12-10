@@ -446,6 +446,9 @@ await groupAgent.call(
 )
 ```
 
+Deleting a record that is already gone succeeds, as it does at the PDS, so you can
+retry a delete without reading the record back first.
+
 ## Managing members and roles
 
 The target group is named by the `repo` field. `member.list` is a query, so
