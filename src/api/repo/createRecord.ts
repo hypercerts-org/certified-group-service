@@ -8,7 +8,7 @@ import {
   resolveGroupDid,
   type AuthedMethodConfig,
 } from '../util.js'
-import type { Operation } from '../../rbac/permissions.js'
+import { isGroupProfile, type Operation } from '../../rbac/permissions.js'
 
 export default function (server: Server, ctx: AppContext) {
   const config: AuthedMethodConfig = {
@@ -27,7 +27,10 @@ export default function (server: Server, ctx: AppContext) {
 
       // RBAC check with audit on denial
       const groupDb = ctx.groupDbs.get(groupDid)
-      const operation: Operation = 'createRecord'
+      // The group's profile records are admin-only, and get no authorship row:
+      // authorship never decides who may change them.
+      const isProfile = isGroupProfile(input.collection, input.rkey)
+      const operation: Operation = isProfile ? 'createRecord:profile' : 'createRecord'
       await assertCanWithAudit(
         ctx,
         groupDb,
@@ -45,15 +48,19 @@ export default function (server: Server, ctx: AppContext) {
 
       // 4. Track authorship + audit log (independent, run in parallel)
       await Promise.all([
-        groupDb
-          .insertInto('group_record_authors')
-          .values({
-            record_uri: response.data.uri,
-            author_did: callerDid,
-            collection: input.collection,
-          })
-          .onConflict((oc) => oc.column('record_uri').doNothing())
-          .execute(),
+        ...(isProfile
+          ? []
+          : [
+              groupDb
+                .insertInto('group_record_authors')
+                .values({
+                  record_uri: response.data.uri,
+                  author_did: callerDid,
+                  collection: input.collection,
+                })
+                .onConflict((oc) => oc.column('record_uri').doNothing())
+                .execute(),
+            ]),
         ctx.audit.log(groupDb, callerDid, operation, 'permitted', {
           collection: input.collection,
           rkey: response.data.uri.split('/').pop(),
