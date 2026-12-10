@@ -33,9 +33,6 @@ function isObject(v: unknown): v is RecordValue {
 const APP_NSID = 'app.certified.group.repo.applyWrites'
 const COM_NSID = 'com.atproto.repo.applyWrites'
 
-/** The lexicons a write's `$type` may come from: ours, or the com.atproto alias. */
-const WRITE_TYPE_PREFIXES = [`${APP_NSID}#`, `${COM_NSID}#`]
-
 /**
  * The PDS labels each result `com.atproto.repo.applyWrites#createResult` (etc.).
  * A client of our lexicon checks results against
@@ -55,18 +52,19 @@ function resultsLabelledFor(nsid: string, data: ComAtprotoRepoApplyWrites.Output
 }
 
 /**
- * Read one write from the request body. Callers of the app.certified lexicon
- * send `$type` `app.certified.group.repo.applyWrites#create` (etc.); callers of
- * the com.atproto alias send `com.atproto.repo.applyWrites#create`. The alias
+ * Read one write from the request body. Each method accepts only its own
+ * lexicon's `$type` values, as a PDS does: `app.certified.group.repo.applyWrites#create`
+ * (etc.) on ours, `com.atproto.repo.applyWrites#create` on the alias. The alias
  * is not schema-validated, so check the shape here.
  */
-function parseWrite(raw: unknown, index: number): Write {
+function parseWrite(nsid: string, raw: unknown, index: number): Write {
   const bad = (msg: string) => new InvalidRequestError(`writes[${index}]: ${msg}`)
   if (!isObject(raw)) throw bad('must be an object')
-  const prefix = WRITE_TYPE_PREFIXES.find(
-    (p) => typeof raw.$type === 'string' && raw.$type.startsWith(p),
-  )
-  const action = prefix ? (raw.$type as string).slice(prefix.length) : undefined
+  const prefix = `${nsid}#`
+  const action =
+    typeof raw.$type === 'string' && raw.$type.startsWith(prefix)
+      ? raw.$type.slice(prefix.length)
+      : undefined
   const { collection, rkey, value } = raw
   if (typeof collection !== 'string') throw bad('collection is required')
   if (rkey !== undefined && typeof rkey !== 'string') throw bad('rkey must be a string')
@@ -149,7 +147,7 @@ export default function (server: Server, ctx: AppContext) {
       if (input.writes.length > MAX_WRITES) {
         throw new InvalidRequestError(`Too many writes. Max: ${MAX_WRITES}`)
       }
-      const writes = input.writes.map(parseWrite)
+      const writes = input.writes.map((raw, i) => parseWrite(nsid, raw, i))
 
       const groupDid = await resolveGroupDid(ctx, auth.credentials, input.repo)
       const groupDb = ctx.groupDbs.get(groupDid)

@@ -41,6 +41,15 @@ const del = (rkey: string) => ({
   rkey,
 })
 
+/** The same write, labelled as callers of the com.atproto.repo.applyWrites alias label it. */
+const asAlias = <W extends { $type: string }>(write: W): W => ({
+  ...write,
+  $type: write.$type.replace(
+    'app.certified.group.repo.applyWrites#',
+    'com.atproto.repo.applyWrites#',
+  ),
+})
+
 type PdsWrite = { $type: string; collection: string; rkey?: string }
 
 /** An AuthVerifier mock that authenticates every call as an API key with these scopes. */
@@ -166,10 +175,7 @@ describe('applyWrites', () => {
   })
 
   it('accepts the com.atproto.repo.applyWrites alias and answers in com.atproto names', async () => {
-    const res = await post(
-      { writes: [{ ...create('a'), $type: 'com.atproto.repo.applyWrites#create' }] },
-      'com.atproto.repo.applyWrites',
-    )
+    const res = await post({ writes: [asAlias(create('a'))] }, 'com.atproto.repo.applyWrites')
     expect(res.status).toBe(200)
     expect(forwarded?.writes).toHaveLength(1)
     expect(res.body.results[0].$type).toBe('com.atproto.repo.applyWrites#createResult')
@@ -276,16 +282,23 @@ describe('applyWrites', () => {
   })
 
   it.each([
-    ['an empty batch', { writes: [] }],
-    ['more than 200 writes', { writes: Array.from({ length: 201 }, (_, i) => create(`k${i}`)) }],
-    ['an unknown write type', { writes: [{ ...create('a'), $type: 'x#upsert' }] }],
-    ['an update without rkey', { writes: [{ ...update('a'), rkey: undefined }] }],
-    ['a $type from another lexicon', { writes: [{ ...create('a'), $type: 'foo.bar#create' }] }],
-    ['a write that is not an object', { writes: ['create'] }],
-    ['a write without collection', { writes: [{ ...create('a'), collection: undefined }] }],
-    ['a create without value', { writes: [{ ...create('a'), value: undefined }] }],
-  ])('rejects %s with 400 before reaching the PDS', async (_label, body) => {
-    const res = await post(body, 'com.atproto.repo.applyWrites')
+    ['an empty batch', []],
+    ['more than 200 writes', Array.from({ length: 201 }, (_, i) => asAlias(create(`k${i}`)))],
+    ['an unknown write type', [{ ...asAlias(create('a')), $type: 'x#upsert' }]],
+    ['an update without rkey', [{ ...asAlias(update('a')), rkey: undefined }]],
+    ['a $type from another lexicon', [{ ...asAlias(create('a')), $type: 'foo.bar#create' }]],
+    ['a write labelled for the app.certified method', [create('a')]],
+    ['a write that is not an object', ['create']],
+    ['a write without collection', [{ ...asAlias(create('a')), collection: undefined }]],
+    ['a create without value', [{ ...asAlias(create('a')), value: undefined }]],
+  ])('rejects %s on the alias with 400 before reaching the PDS', async (_label, writes) => {
+    const res = await post({ writes }, 'com.atproto.repo.applyWrites')
+    expect(res.status).toBe(400)
+    expect(forwarded).toBeUndefined()
+  })
+
+  it('rejects a com.atproto-labelled write on the app.certified method', async () => {
+    const res = await post({ writes: [asAlias(create('a'))] })
     expect(res.status).toBe(400)
     expect(forwarded).toBeUndefined()
   })
