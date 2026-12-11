@@ -8,7 +8,7 @@ import {
   resolveGroupDid,
   type AuthedMethodConfig,
 } from '../util.js'
-import { canPerform, type Operation } from '../../rbac/permissions.js'
+import { canPerform, isGroupProfile, type Operation } from '../../rbac/permissions.js'
 import { repoScopesCover } from '../../auth/scopes.js'
 
 export default function (server: Server, ctx: AppContext) {
@@ -27,7 +27,7 @@ export default function (server: Server, ctx: AppContext) {
       const groupDb = ctx.groupDbs.get(groupDid)
 
       // Determine operation based on what's being updated
-      const isProfileUpdate = input.collection === 'app.bsky.actor.profile' && input.rkey === 'self'
+      const isProfileUpdate = isGroupProfile(input.collection, input.rkey)
 
       let operation: Operation
       let createOnly = false

@@ -65,3 +65,8 @@ export function canPerform(userRole: Role, operation: Operation): boolean {
   const userLevel = ROLE_HIERARCHY[userRole]
   return userLevel >= requiredLevel
 }
+
+/** The group's Bluesky profile record, which only admins may change (`putRecord:profile`). */
+export function isGroupProfile(collection: string, rkey: string | undefined): boolean {
+  return collection === 'app.bsky.actor.profile' && rkey === 'self'
+}
