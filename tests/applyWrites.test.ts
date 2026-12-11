@@ -158,6 +158,15 @@ describe('applyWrites', () => {
     expect(audit.filter((e) => e.result === 'permitted')).toHaveLength(2)
   })
 
+  it('lets the generated client accept a commit labelled com.atproto.repo.defs#commitMeta', () => {
+    const body = {
+      commit: { $type: 'com.atproto.repo.defs#commitMeta', cid: CID, rev: REV },
+      results: [],
+    }
+    const parsed = cgsClient.certified.group.repo.applyWrites.main.output.schema.safeParse(body)
+    expect(parsed.success).toBe(true)
+  })
+
   it('answers in its own lexicon, so the generated client accepts the response', async () => {
     await seedAuthorship(groupDb, uri('mine'), CALLER, POST)
     const res = await post({ writes: [create('a'), update('mine'), del('mine')] })
@@ -293,6 +302,20 @@ describe('applyWrites', () => {
     ['a create without value', [{ ...asAlias(create('a')), value: undefined }]],
   ])('rejects %s on the alias with 400 before reaching the PDS', async (_label, writes) => {
     const res = await post({ writes }, 'com.atproto.repo.applyWrites')
+    expect(res.status).toBe(400)
+    expect(forwarded).toBeUndefined()
+  })
+
+  it.each([
+    ['a non-string repo', { repo: 42 }],
+    ['a null repo', { repo: null }],
+    ['a non-boolean validate', { validate: 'yes' }],
+    ['a non-CID swapCommit', { swapCommit: 42 }],
+  ])('rejects %s on the alias with 400 before reaching the PDS', async (_label, fields) => {
+    const res = await post(
+      { writes: [asAlias(create('a'))], ...fields },
+      'com.atproto.repo.applyWrites',
+    )
     expect(res.status).toBe(400)
     expect(forwarded).toBeUndefined()
   })

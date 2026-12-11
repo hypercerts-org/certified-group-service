@@ -423,9 +423,9 @@ curl -X POST https://group-service.example.com/xrpc/com.atproto.repo.deleteRecor
 
 ---
 
-### `POST /xrpc/com.atproto.repo.applyWrites`
+### `POST /xrpc/app.certified.group.repo.applyWrites`
 
-Alias: `POST /xrpc/app.certified.group.repo.applyWrites`
+Alias: `POST /xrpc/com.atproto.repo.applyWrites`
 
 Apply up to 200 creates, updates and deletes to the group's repository in one commit. Either every write succeeds or none does, so a multi-record change (for example a project with its first activity) cannot leave half its records behind.
 
@@ -443,6 +443,8 @@ Apply up to 200 creates, updates and deletes to the group's repository in one co
 An API key needs a matching `repo:<collection>?action=create|update|delete` scope for every write.
 
 A `#create` fails the batch if a record already exists at its key, and an `#update` fails it if no record exists. The PDS reports both as a server error, which reaches the caller as `502 UpstreamFailure` with nothing written. Use `#update` only for records that exist.
+
+A `502` can also mean the PDS could not be reached or its reply was lost. Then the batch may or may not have been written, so check the repository before retrying, especially creates without an `rkey`, which would otherwise be created twice.
 
 **Request body:**
 
@@ -489,14 +491,14 @@ On the `com.atproto.repo.applyWrites` alias, use the standard `$type` values (`c
 
 **Errors:**
 
-| Code | Name                   | Description                                                                         |
-| ---- | ---------------------- | ----------------------------------------------------------------------------------- |
-| 400  | InvalidRequest         | Empty batch, more than 200 writes, or a malformed write                             |
-| 400  | InvalidSwap            | `swapCommit` check failed (stale CID); nothing written                              |
-| 401  | AuthenticationRequired | Missing or invalid JWT                                                              |
-| 401  | Unknown group          | `repo` names no registered group (or fails to resolve)                              |
-| 403  | Forbidden              | The caller may not perform one of the writes; nothing written                       |
-| 502  | UpstreamFailure        | The PDS refused the batch, for example a create at an existing key; nothing written |
+| Code | Name                   | Description                                                                                                                     |
+| ---- | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| 400  | InvalidRequest         | Empty batch, more than 200 writes, or a malformed write                                                                         |
+| 400  | InvalidSwap            | `swapCommit` check failed (stale CID); nothing written                                                                          |
+| 401  | AuthenticationRequired | Missing or invalid JWT                                                                                                          |
+| 401  | Unknown group          | `repo` names no registered group (or fails to resolve)                                                                          |
+| 403  | Forbidden              | The caller may not perform one of the writes; nothing written                                                                   |
+| 502  | UpstreamFailure        | The PDS refused the batch (for example a create at an existing key; nothing written), or could not be reached (outcome unknown) |
 
 ---
 

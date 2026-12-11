@@ -38,7 +38,7 @@
         "schema": {
           "type": "object",
           "properties": {
-            "commit": { "type": "ref", "ref": "#commitMeta" },
+            "commit": { "type": "ref", "ref": "com.atproto.repo.defs#commitMeta" },
             "results": {
               "type": "array",
               "items": {
@@ -102,14 +102,6 @@
         "uri": { "type": "string", "format": "at-uri" },
         "cid": { "type": "string", "format": "cid" },
         "validationStatus": { "type": "string", "knownValues": ["valid", "unknown"] }
-      }
-    },
-    "commitMeta": {
-      "type": "object",
-      "required": ["cid", "rev"],
-      "properties": {
-        "cid": { "type": "string", "format": "cid" },
-        "rev": { "type": "string", "format": "tid" }
       }
     },
     "deleteResult": {

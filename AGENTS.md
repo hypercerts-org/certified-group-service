@@ -100,10 +100,10 @@ Thresholds and a reference snapshot below. Run `pnpm test:coverage` for the curr
 
 | Metric     | Coverage | Threshold |
 | ---------- | -------- | --------- |
-| Statements | 96.14%   | 96        |
-| Branches   | 92.26%   | 92        |
-| Functions  | 94.78%   | 94        |
-| Lines      | 96.14%   | 96        |
+| Statements | 96.10%   | 96        |
+| Branches   | 92.13%   | 92        |
+| Functions  | 94.71%   | 94        |
+| Lines      | 96.10%   | 96        |
 
 ### Known gaps (highest impact first)
 

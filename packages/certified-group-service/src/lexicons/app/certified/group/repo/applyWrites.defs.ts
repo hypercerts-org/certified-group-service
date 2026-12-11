@@ -3,6 +3,7 @@
  */
 
 import { l } from "@atproto/lex";
+import * as RepoDefs from "../../../../com/atproto/repo/defs.defs.js";
 
 const $nsid = "app.certified.group.repo.applyWrites";
 
@@ -19,7 +20,7 @@ export const $input = /*#__PURE__*/ l.jsonPayload({"repo":/*#__PURE__*/ l.string
 export type $Input<B = l.BinaryData> = l.InferPayload<typeof $input, B>;
 export type $InputBody<B = l.BinaryData> = l.InferPayloadBody<typeof $input, B>;
 
-export const $output = /*#__PURE__*/ l.jsonPayload({"commit":/*#__PURE__*/ l.optional(/*#__PURE__*/ l.ref<CommitMeta>((() => commitMeta) as any)),"results":/*#__PURE__*/ l.optional(/*#__PURE__*/ l.array(/*#__PURE__*/ l.typedUnion([/*#__PURE__*/ l.typedRef<CreateResult>((() => createResult) as any),/*#__PURE__*/ l.typedRef<UpdateResult>((() => updateResult) as any),/*#__PURE__*/ l.typedRef<DeleteResult>((() => deleteResult) as any)], true), ))});
+export const $output = /*#__PURE__*/ l.jsonPayload({"commit":/*#__PURE__*/ l.optional(/*#__PURE__*/ l.ref<RepoDefs.CommitMeta>((() => RepoDefs.commitMeta) as any)),"results":/*#__PURE__*/ l.optional(/*#__PURE__*/ l.array(/*#__PURE__*/ l.typedUnion([/*#__PURE__*/ l.typedRef<CreateResult>((() => createResult) as any),/*#__PURE__*/ l.typedRef<UpdateResult>((() => updateResult) as any),/*#__PURE__*/ l.typedRef<DeleteResult>((() => deleteResult) as any)], true), ))});
 
 export type $Output<B = l.BinaryData> = l.InferPayload<typeof $output, B>;
 export type $OutputBody<B = l.BinaryData> = l.InferPayloadBody<typeof $output, B>;
@@ -80,14 +81,6 @@ export type { UpdateResult };
 const updateResult = /*#__PURE__*/ l.typedObject<UpdateResult>($nsid, "updateResult", /*#__PURE__*/ l.object({"uri":/*#__PURE__*/ l.string({"format":"at-uri"}),"cid":/*#__PURE__*/ l.string({"format":"cid"}),"validationStatus":/*#__PURE__*/ l.optional(/*#__PURE__*/ l.string<{"knownValues":["valid","unknown"]}>())}));
 
 export { updateResult };
-
-type CommitMeta = { $type?: "app.certified.group.repo.applyWrites#commitMeta";"cid":l.CidString;"rev":l.TidString };
-
-export type { CommitMeta };
-
-const commitMeta = /*#__PURE__*/ l.typedObject<CommitMeta>($nsid, "commitMeta", /*#__PURE__*/ l.object({"cid":/*#__PURE__*/ l.string({"format":"cid"}),"rev":/*#__PURE__*/ l.string({"format":"tid"})}));
-
-export { commitMeta };
 
 type DeleteResult = { $type?: "app.certified.group.repo.applyWrites#deleteResult" };
 

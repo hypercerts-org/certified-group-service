@@ -14,7 +14,7 @@ import {
   type AuthedMethodConfig,
 } from '../util.js'
 
-/** The PDS refuses larger batches. Checked here too: the com.atproto alias has no schema. */
+/** The PDS refuses larger batches. Checked here too: the com.atproto lexicon sets no maxLength. */
 const MAX_WRITES = 200
 
 type RecordValue = { [x: string]: unknown }
@@ -24,11 +24,10 @@ type Write =
   | { action: 'update'; collection: string; rkey: string; value: RecordValue }
   | { action: 'delete'; collection: string; rkey: string }
 
-type PdsWrite = ComAtprotoRepoApplyWrites.InputSchema['writes'][number]
+/** A write as either lexicon's closed union admits it, after schema validation. */
+type LexiconWrite = { $type: string; collection: string; rkey?: string; value?: RecordValue }
 
-function isObject(v: unknown): v is RecordValue {
-  return typeof v === 'object' && v !== null && !Array.isArray(v)
-}
+type PdsWrite = ComAtprotoRepoApplyWrites.InputSchema['writes'][number]
 
 const APP_NSID = 'app.certified.group.repo.applyWrites'
 const COM_NSID = 'com.atproto.repo.applyWrites'
@@ -54,32 +53,23 @@ function resultsLabelledFor(nsid: string, data: ComAtprotoRepoApplyWrites.Output
 /**
  * Read one write from the request body. Each method accepts only its own
  * lexicon's `$type` values, as a PDS does: `app.certified.group.repo.applyWrites#create`
- * (etc.) on ours, `com.atproto.repo.applyWrites#create` on the alias. The alias
- * is not schema-validated, so check the shape here.
+ * (etc.) on ours, `com.atproto.repo.applyWrites#create` on the alias. The
+ * xrpc server has already validated the body against that lexicon (closed
+ * union, required fields), so this only maps `$type` to an action.
  */
 function parseWrite(nsid: string, raw: unknown, index: number): Write {
-  const bad = (msg: string) => new InvalidRequestError(`writes[${index}]: ${msg}`)
-  if (!isObject(raw)) throw bad('must be an object')
-  const prefix = `${nsid}#`
-  const action =
-    typeof raw.$type === 'string' && raw.$type.startsWith(prefix)
-      ? raw.$type.slice(prefix.length)
-      : undefined
-  const { collection, rkey, value } = raw
-  if (typeof collection !== 'string') throw bad('collection is required')
-  if (rkey !== undefined && typeof rkey !== 'string') throw bad('rkey must be a string')
-
-  if (action === 'create') {
-    if (!isObject(value)) throw bad('value is required')
-    return { action, collection, rkey, value }
+  const { $type, collection, rkey, value } = raw as LexiconWrite
+  const action = $type.startsWith(`${nsid}#`) ? $type.slice(nsid.length + 1) : ''
+  switch (action) {
+    case 'create':
+      return { action, collection, rkey, value: value as RecordValue }
+    case 'update':
+      return { action, collection, rkey: rkey as string, value: value as RecordValue }
+    case 'delete':
+      return { action, collection, rkey: rkey as string }
+    default:
+      throw new InvalidRequestError(`writes[${index}]: unknown $type`)
   }
-  if (action === 'update' || action === 'delete') {
-    if (rkey === undefined) throw bad('rkey is required')
-    if (action === 'delete') return { action, collection, rkey }
-    if (!isObject(value)) throw bad('value is required')
-    return { action, collection, rkey, value }
-  }
-  throw bad('unknown $type')
 }
 
 function toPdsWrite(write: Write): PdsWrite {
