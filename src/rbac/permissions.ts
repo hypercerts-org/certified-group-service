@@ -7,7 +7,9 @@ export type Operation =
   | 'deleteAnyRecord'
   | 'putOwnRecord'
   | 'putAnyRecord'
+  | 'createRecord:profile'
   | 'putRecord:profile'
+  | 'deleteRecord:profile'
   | 'member.add'
   | 'member.remove'
   | 'member.list'
@@ -38,7 +40,9 @@ const MIN_ROLE_FOR_OPERATION: Record<Operation, Role> = {
   'member.list': 'member',
   putAnyRecord: 'admin',
   deleteAnyRecord: 'admin',
+  'createRecord:profile': 'admin',
   'putRecord:profile': 'admin',
+  'deleteRecord:profile': 'admin',
   'member.add': 'admin',
   'member.remove': 'admin',
   'audit.query': 'admin',
@@ -66,7 +70,24 @@ export function canPerform(userRole: Role, operation: Operation): boolean {
   return userLevel >= requiredLevel
 }
 
-/** The group's Bluesky profile record, which only admins may change (`putRecord:profile`). */
-export function isGroupProfile(collection: string, rkey: string | undefined): boolean {
-  return collection === 'app.bsky.actor.profile' && rkey === 'self'
+/**
+ * Collections that describe the group itself: its Bluesky profile, its
+ * Certified profile and its organization details. Each lexicon allows only the
+ * key `self`, so no other record in them is legitimate.
+ */
+const GROUP_PROFILE_COLLECTIONS = new Set([
+  'app.bsky.actor.profile',
+  'app.certified.actor.profile',
+  'app.certified.actor.organization',
+])
+
+/**
+ * Whether a record is in one of the group's profile collections. Only admins
+ * may create, change or delete records there (`createRecord:profile`,
+ * `putRecord:profile`, `deleteRecord:profile`), at any key and whoever wrote
+ * them: a member must not be able to add stray records an indexer could read
+ * as the group's profile.
+ */
+export function isGroupProfile(collection: string): boolean {
+  return GROUP_PROFILE_COLLECTIONS.has(collection)
 }

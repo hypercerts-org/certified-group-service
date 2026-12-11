@@ -27,7 +27,7 @@ export default function (server: Server, ctx: AppContext) {
       const groupDb = ctx.groupDbs.get(groupDid)
 
       // Determine operation based on what's being updated
-      const isProfileUpdate = isGroupProfile(input.collection, input.rkey)
+      const isProfileUpdate = isGroupProfile(input.collection)
 
       let operation: Operation
       let createOnly = false

@@ -90,21 +90,23 @@ Roles are compared numerically. A higher level grants all permissions of lower l
 
 ### Permission matrix
 
-| Operation           | Minimum role | Description                                                  |
-| ------------------- | ------------ | ------------------------------------------------------------ |
-| `createRecord`      | member       | Create new records in the group repo                         |
-| `uploadBlob`        | member       | Upload media/blobs                                           |
-| `deleteOwnRecord`   | member       | Delete records you authored                                  |
-| `putOwnRecord`      | member       | Edit records you authored                                    |
-| `member.list`       | member       | List group members                                           |
-| `putAnyRecord`      | admin        | Edit another member's record or write at an untracked key    |
-| `deleteAnyRecord`   | admin        | Delete any member's records                                  |
-| `putRecord:profile` | admin        | Edit the group's profile (`app.bsky.actor.profile` / `self`) |
-| `member.add`        | admin        | Add new members                                              |
-| `member.remove`     | admin        | Remove members (with restrictions)                           |
-| `audit.query`       | admin        | Query the audit log                                          |
-| `role.set`          | owner        | Change member roles                                          |
-| `group.destroy`     | owner        | Remove the group from the service (account left intact)      |
+| Operation              | Minimum role | Description                                               |
+| ---------------------- | ------------ | --------------------------------------------------------- |
+| `createRecord`         | member       | Create new records in the group repo                      |
+| `uploadBlob`           | member       | Upload media/blobs                                        |
+| `deleteOwnRecord`      | member       | Delete records you authored                               |
+| `putOwnRecord`         | member       | Edit records you authored                                 |
+| `member.list`          | member       | List group members                                        |
+| `putAnyRecord`         | admin        | Edit another member's record or write at an untracked key |
+| `deleteAnyRecord`      | admin        | Delete any member's records                               |
+| `createRecord:profile` | admin        | Create one of the group's profile records                 |
+| `putRecord:profile`    | admin        | Edit one of the group's profile records                   |
+| `deleteRecord:profile` | admin        | Delete one of the group's profile records                 |
+| `member.add`           | admin        | Add new members                                           |
+| `member.remove`        | admin        | Remove members (with restrictions)                        |
+| `audit.query`          | admin        | Query the audit log                                       |
+| `role.set`             | owner        | Change member roles                                       |
+| `group.destroy`        | owner        | Remove the group from the service (account left intact)   |
 
 ### Special rules
 
@@ -112,7 +114,7 @@ Roles are compared numerically. A higher level grants all permissions of lower l
 - **Cannot assign roles above assignable set**: `member.add` only allows assigning `member` or `admin` — not `owner`
 - **Self-removal succeeds for non-owners**: Any non-owner member can remove themselves regardless of role. The owner cannot self-remove — the `CannotRemoveOwner` guard fires before the self-removal path; transfer ownership away first.
 - **Owner role is immutable**: `role.set` rejects both promoting a member to owner (`CannotPromoteToOwner`) and changing an existing owner's role (`CannotModifyOwner`); `member.remove` rejects removing an owner (`CannotRemoveOwner`). Each group has exactly one owner (initially the registrant). Ownership moves only through the dedicated two-phase [`ownershipTransfer.*`](api-reference.md#ownership-transfer) handshake (owner proposes, proposed member accepts) or the operator-only [`admin.setOwner`](api-reference.md#post-xrpcappcertifiedgroupadminsetowner) break-glass endpoint — never through `role.set`.
-- **Author-based record ownership**: `putRecord` and `deleteRecord` check the `group_record_authors` table to determine if the caller authored the record, then select the appropriate operation (`putOwnRecord` / `putAnyRecord` vs `putRecord:profile`, `deleteOwnRecord` vs `deleteAnyRecord`). Members can only edit or delete their own records. Writing at an untracked key first requires create access. Without `putAnyRecord` access (including the matching collection `update` scope for API keys), the write is create-only.
+- **Author-based record ownership**: `putRecord` and `deleteRecord` check the `group_record_authors` table to determine if the caller authored the record, then select the appropriate operation (`putOwnRecord` vs `putAnyRecord`, `deleteOwnRecord` vs `deleteAnyRecord`). Records in the group's profile collections (`app.bsky.actor.profile`, `app.certified.actor.profile` and `app.certified.actor.organization`, at any key) skip authorship: creating, editing or deleting them is admin-only (`createRecord:profile`, `putRecord:profile`, `deleteRecord:profile`). Members can only edit or delete their own records. Writing at an untracked key first requires create access. Without `putAnyRecord` access (including the matching collection `update` scope for API keys), the write is create-only.
 
 ### RBAC enforcement
 
