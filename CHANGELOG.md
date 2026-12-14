@@ -1,5 +1,58 @@
 # group-service
 
+## 0.8.0
+
+### Who should read this release
+
+- **End users:**
+  - [Breaking: only admins can create, change or delete a group's profile and organization details.](#v0.8.0-breaking-only-admins-can-create-change-or-delete-a-group-s)
+  - [Deleting a record that is already gone now succeeds for members instead of failing with 403.](#v0.8.0-deleting-a-record-that-is-already-gone-now-succeeds-for)
+- **Client app developers:**
+  - [Apps can now save several related records to a group in one step, so a change either fully succeeds or leaves nothing behind.](#v0.8.0-apps-can-now-save-several-related-records-to-a-group-in-one)
+  - [Breaking: only admins can create, change or delete a group's profile and organization details.](#v0.8.0-breaking-only-admins-can-create-change-or-delete-a-group-s)
+  - [Apps can now use narrowly scoped sign-in permissions when listing a user's groups, creating a group, or importing an account as a group.](#v0.8.0-apps-can-now-use-narrowly-scoped-sign-in-permissions-when)
+  - [Deleting a record that is already gone now succeeds for members instead of failing with 403.](#v0.8.0-deleting-a-record-that-is-already-gone-now-succeeds-for)
+
+### Minor Changes
+
+- <a id="v0.8.0-apps-can-now-save-several-related-records-to-a-group-in-one"></a> [#116](https://github.com/hypercerts-org/certified-group-service/pull/116) [`7a8b3b7`](https://github.com/hypercerts-org/certified-group-service/commit/7a8b3b79a847aa6acfa9a7ed15f765907ef56f50) Thanks [@kristoferlund](https://github.com/kristoferlund)! - Apps can now save several related records to a group in one step, so a change either fully succeeds or leaves nothing behind.
+
+  **Affects:** Client app developers
+
+  **Client app developers:** new procedure `app.certified.group.repo.applyWrites` (alias `com.atproto.repo.applyWrites`), mirroring `com.atproto.repo.applyWrites`. See `docs/api-reference.md`.
+  - Up to 200 `#create`, `#update` and `#delete` writes, committed atomically by the group's PDS. Optional `validate` and `swapCommit` are forwarded.
+  - Each write is authorized like the matching single-record call (`createRecord`, `putOwnRecord` / `putAnyRecord`, `putRecord:profile`, `deleteOwnRecord` / `deleteAnyRecord`), and API keys need the matching `repo:<collection>?action=…` scope for every write. If any write is refused, the whole batch fails with `403` before anything is written.
+  - `#create` fails the batch if the key already exists and `#update` fails it if the record does not. The PDS reports both as a server error, surfaced as `502 UpstreamFailure` with nothing written, so use `#update` only for existing records. A `502` from an unreachable PDS has an unknown outcome: check the repository before retrying.
+  - The bindings package exports the new method.
+
+- <a id="v0.8.0-breaking-only-admins-can-create-change-or-delete-a-group-s"></a> [#116](https://github.com/hypercerts-org/certified-group-service/pull/116) [`476096b`](https://github.com/hypercerts-org/certified-group-service/commit/476096b32d2e8738d9e27c21b3af1876818f4f0f) Thanks [@kristoferlund](https://github.com/kristoferlund)! - Breaking: only admins can create, change or delete a group's profile and organization details.
+
+  **Affects:** End users, Client app developers
+
+  **End users:** members who are not admins can no longer set up the group's profile or organization details when none exist yet, or delete them. Before, a member could create one of these and then edit or delete it.
+
+  **Client app developers:** the group's profile records are the records in `app.bsky.actor.profile`, `app.certified.actor.profile` and `app.certified.actor.organization`. Their lexicons allow only the key `self`, and the rule applies at any key, so members can no longer add stray records to these collections either.
+  - Creating, updating or deleting one of them now requires admin through `createRecord`, `putRecord`, `deleteRecord` and `app.certified.group.repo.applyWrites`, whoever created it. A member gets `403`. Updating `app.bsky.actor.profile` was already admin-only.
+  - New RBAC operations `createRecord:profile` and `deleteRecord:profile` appear in the audit log next to `putRecord:profile`. API keys need the matching `repo:<collection>?action=create`, `update` or `delete` scope.
+  - These records no longer get an authorship entry when created.
+  - An admin API key that creates one of the two certified records with `putRecord` now needs `update` scope, as the Bluesky profile already did; through `createRecord` or `applyWrites` it needs `create`.
+
+- <a id="v0.8.0-apps-can-now-use-narrowly-scoped-sign-in-permissions-when"></a> [#116](https://github.com/hypercerts-org/certified-group-service/pull/116) [`5abec8a`](https://github.com/hypercerts-org/certified-group-service/commit/5abec8ad8814b021c10670c739997e4476130270) Thanks [@kristoferlund](https://github.com/kristoferlund)! - Apps can now use narrowly scoped sign-in permissions when listing a user's groups, creating a group, or importing an account as a group.
+
+  **Affects:** Client app developers
+
+  **Client app developers:** `app.certified.groups.membership.list`, `app.certified.group.register` and `app.certified.group.import` now accept a service-auth JWT whose `aud` is `did:web:<host>#certified_group_service`, as group-scoped methods already did. Previously they accepted only the bare service DID, which blocked moving from the `transition:generic` OAuth scope to granular `rpc:` scopes (whose `aud` must carry the service-id fragment). The bare service DID keeps working, so no change is needed. A token whose only fault is its `aud` is still rejected with `401 jwt audience does not match service did` (`BadJwtAudience`), as before.
+
+### Patch Changes
+
+- <a id="v0.8.0-deleting-a-record-that-is-already-gone-now-succeeds-for"></a> [#116](https://github.com/hypercerts-org/certified-group-service/pull/116) [`3687361`](https://github.com/hypercerts-org/certified-group-service/commit/3687361d6e8c6336445a188c1fc3d32768347322) Thanks [@kristoferlund](https://github.com/kristoferlund)! - Deleting a record that is already gone now succeeds for members instead of failing with 403.
+
+  **Affects:** End users, Client app developers
+
+  A missing record has no author entry in CGS, so the delete counted as deleting someone else's record, which needs admin. A member's retry or double click was therefore refused. When a member deletes a record they did not write, CGS now asks the group's PDS whether it still exists. If it is gone, the delete succeeds without changing anything, as it does at the PDS, and the audit entry is `deleteOwnRecord` with `alreadyDeleted: true`. If it exists, deleting it still needs admin. Non-members, and API keys without the collection's `delete` scope, are refused before the lookup. Admins' deletes are unchanged.
+
+  Apps that read a record back after a 403 to tell "already deleted" from "not allowed" no longer need to.
+
 ## 0.7.0
 
 ### Who should read this release
