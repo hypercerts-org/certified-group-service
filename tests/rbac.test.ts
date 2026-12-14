@@ -25,7 +25,9 @@ describe('canPerform', () => {
   const adminOps: Operation[] = [
     'putAnyRecord',
     'deleteAnyRecord',
+    'createRecord:profile',
     'putRecord:profile',
+    'deleteRecord:profile',
     'member.add',
     'member.remove',
     'audit.query',
@@ -143,7 +145,9 @@ describe('RBAC constants', () => {
       'keys.delete',
       'putAnyRecord',
       'deleteAnyRecord',
+      'createRecord:profile',
       'putRecord:profile',
+      'deleteRecord:profile',
       'member.add',
       'member.remove',
       'audit.query',
@@ -153,11 +157,11 @@ describe('RBAC constants', () => {
     // member: 8 ops
     const memberOps = allOps.filter((op) => canPerform('member', op))
     expect(memberOps).toHaveLength(8)
-    // admin: 14 ops
+    // admin: 16 ops
     const adminOps = allOps.filter((op) => canPerform('admin', op))
-    expect(adminOps).toHaveLength(14)
-    // owner: all 16
+    expect(adminOps).toHaveLength(16)
+    // owner: all 18
     const ownerOps = allOps.filter((op) => canPerform('owner', op))
-    expect(ownerOps).toHaveLength(16)
+    expect(ownerOps).toHaveLength(18)
   })
 })

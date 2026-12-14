@@ -73,7 +73,7 @@ path (full list:
   service-DID `aud` **and** send `repo` (both together). See
   [references/targeting.md](references/targeting.md).
 - `401 jwt audience does not match service did` — half-migrated: you sent `repo`
-  on a query but `aud` is still the group DID. Set `aud` = service DID.
+  on a query (or as the querystring `repo` of a procedure) but `aud` is still the group DID. Set `aud` = service DID.
 - `401 Unknown group` — `repo` named no registered group. Check the handle/DID.
 - `401 Could not resolve repo to a DID` — the `repo` handle doesn't resolve at all.
 - `401 Missing repo for API-key request` — forgot querystring `repo` on a key

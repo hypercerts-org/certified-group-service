@@ -1,6 +1,7 @@
 import type { Server } from '@atproto/xrpc-server'
 import type { AppContext } from '../context.js'
 
+import applyWrites from './repo/applyWrites.js'
 import createRecord from './repo/createRecord.js'
 import deleteRecord from './repo/deleteRecord.js'
 import putRecord from './repo/putRecord.js'
@@ -24,6 +25,7 @@ import ownershipTransferCancel from './ownershipTransfer/cancel.js'
 import ownershipTransferStatus from './ownershipTransfer/status.js'
 
 export function registerXrpcMethods(server: Server, ctx: AppContext): void {
+  applyWrites(server, ctx)
   createRecord(server, ctx)
   deleteRecord(server, ctx)
   putRecord(server, ctx)

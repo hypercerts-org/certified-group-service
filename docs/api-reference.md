@@ -44,6 +44,8 @@ Group-scoped methods name their target group with an explicit `repo` field — a
 - **Query methods** (`member.list`, `audit.query`) and **raw-body / body-less methods** (`repo.uploadBlob`, `group.destroy`) read `repo` from the **querystring** (`?repo=<handle-or-did>`).
 - **JSON-body procedures** (`createRecord`, `putRecord`, `deleteRecord`, `member.add`, `member.remove`, `role.set`) read `repo` from the request **body**.
 
+The `app.certified.group.*` procedures that take `repo` in the body (except `admin.setOwner`, which uses operator Basic auth) also declare it as an optional querystring parameter in their lexicons, so clients generated from them (such as `@hypercerts-org/certified-group-service`) can pass it in the call options (`{ params: { repo } }`). API-key requests must send it there (see [Authenticating with an API key](#authenticating-with-an-api-key)). On a JWT call it is optional, but if sent the JWT `aud` must be the service DID. A nonempty querystring `repo` that is not a valid handle or DID, or a `repo` sent more than once, is rejected with `400 InvalidRequest` before authentication, on JWT and API-key calls alike. An empty `?repo=` counts as omitted: a JWT call proceeds as if it were absent, and an API-key call gets `401 Missing repo for API-key request`. The `com.atproto.repo.*` aliases of the record operations declare no params and are unchanged.
+
 `repo` is the group selector itself; the service enforces authorization per-group via RBAC (membership/role), so a caller can only act on groups they already hold a role in. A `repo` that names no registered group is rejected with `401 Unknown group`; a handle that does not resolve is rejected with `401 Could not resolve repo to a DID`. The `repo` value is **not** covered by the JWT signature — the service-auth JWT signs only `iss`/`aud`/`exp`/`lxm`/`jti`, matching standard atproto, which never signs the resource. See `docs/design/aud-deprecation.md` for the security rationale.
 
 Cross-group endpoints under `app.certified.groups.*` and the group-lifecycle methods `register` / `import` target the service itself (`aud` = service DID) and take no `repo`.
@@ -59,7 +61,7 @@ A transitional form remains accepted during the migration window: set the JWT `a
 | `repo` field       | absent                       | present             |
 | Deprecation header | `Deprecation: true` + `Link` | none                |
 
-`repo` and the service-DID `aud` change **together**: for a query, sending `repo` with `aud` = a group DID is rejected with `jwt audience does not match service did` — there is no half-migrated state. Responses on the legacy path carry RFC 8594 headers (`Deprecation: true` + a `Link`); no `Sunset` date is set yet.
+`repo` and the service-DID `aud` change **together**: for a query (or any call that sends a querystring `repo`), sending `repo` with `aud` = a group DID is rejected with `jwt audience does not match service did` — there is no half-migrated state. Responses on the legacy path carry RFC 8594 headers (`Deprecation: true` + a `Link`); no `Sunset` date is set yet.
 
 For the full migration walkthrough (per-method `repo` placement, direct vs proxied, detecting un-migrated calls) see [`aud-migration.md`](./aud-migration.md); for the design rationale see [`design/aud-deprecation.md`](./design/aud-deprecation.md).
 
@@ -225,7 +227,7 @@ Destroy is **lossy and irreversible.** The per-group database — the member ros
 
 These endpoints proxy requests to the group's backing PDS after authentication and authorization.
 
-Each record operation accepts both the standard AT Protocol NSID and a custom alias. For example, `com.atproto.repo.createRecord` and `app.certified.group.repo.createRecord` are interchangeable. The custom NSIDs are useful when the client's PDS needs an explicit lexicon to route via `atproto-proxy`.
+Each record operation accepts both the standard AT Protocol NSID and a custom alias. For example, `com.atproto.repo.createRecord` and `app.certified.group.repo.createRecord` are interchangeable, except that only the `app.certified.group.repo.*` NSIDs declare the optional querystring `repo` (see [Targeting a group](#targeting-a-group)); the `com.atproto.repo.*` aliases do not validate it against a lexicon, so a malformed value is not rejected with `400` there. The aliases still read it, though: an API-key call uses it to select the group, and a JWT call that sends it needs `aud` = the service DID. The custom NSIDs are useful when the client's PDS needs an explicit lexicon to route via `atproto-proxy`.
 
 ### `POST /xrpc/com.atproto.repo.createRecord`
 
@@ -233,7 +235,14 @@ Alias: `POST /xrpc/app.certified.group.repo.createRecord`
 
 Create a new record in the group's repository.
 
-**Required role:** member
+**Required role:**
+
+| Scenario                                    | Operation              | Required role |
+| ------------------------------------------- | ---------------------- | ------------- |
+| Creating any other record                   | `createRecord`         | member        |
+| Creating one of the group's profile records | `createRecord:profile` | admin         |
+
+The group's profile records are the records in `app.bsky.actor.profile`, `app.certified.actor.profile` and `app.certified.actor.organization`. Their lexicons allow only the key `self`; the rule applies at any key, so members cannot add stray records to these collections. Only admins may create, change or delete them, whoever created them, and they get no authorship entry.
 
 The target group is named by the `repo` body field (a handle or DID), with JWT `aud` = service DID. The legacy `aud` = group DID form (no `repo`) still works but is deprecated; see [Targeting a group](#targeting-a-group).
 
@@ -301,7 +310,7 @@ Update an existing record or create one at a specific key.
 
 | Scenario                                                                | Operation           | Required role |
 | ----------------------------------------------------------------------- | ------------------- | ------------- |
-| Updating `app.bsky.actor.profile` with rkey `self`                      | `putRecord:profile` | admin         |
+| Updating one of the group's profile records (see `createRecord`)        | `putRecord:profile` | admin         |
 | Updating a record you authored                                          | `putOwnRecord`      | member        |
 | Updating another member's record                                        | `putAnyRecord`      | admin         |
 | Writing at an untracked key with `putAnyRecord` access                  | `putAnyRecord`      | admin         |
@@ -374,10 +383,14 @@ Delete a record from the group's repository.
 
 **Required role:**
 
-| Scenario                         | Operation         | Required role |
-| -------------------------------- | ----------------- | ------------- |
-| Deleting a record you authored   | `deleteOwnRecord` | member        |
-| Deleting another member's record | `deleteAnyRecord` | admin         |
+| Scenario                                                         | Operation              | Required role |
+| ---------------------------------------------------------------- | ---------------------- | ------------- |
+| Deleting a record you authored                                   | `deleteOwnRecord`      | member        |
+| Deleting another member's record                                 | `deleteAnyRecord`      | admin         |
+| Deleting a record that no longer exists                          | `deleteOwnRecord`      | member        |
+| Deleting one of the group's profile records (see `createRecord`) | `deleteRecord:profile` | admin         |
+
+Deleting a record that is already gone succeeds without changing anything, as it does at the PDS, so a retry or double click does not fail. Callers without the member right to delete (or, for API keys, the collection's `delete` scope) are refused first. Admins' deletes go straight to the PDS. When a member deletes a record they did not author, CGS asks the PDS whether it still exists. If it does, deleting it needs `deleteAnyRecord`. If it does not, the call returns success and changes nothing: no delete is sent to the PDS, and CGS's author records are left alone. A failed lookup is returned as other PDS errors are: upstream failures as `502 UpstreamFailure`.
 
 The target group is named by the `repo` body field (a handle or DID), with JWT `aud` = service DID. The legacy `aud` = group DID form (no `repo`) still works but is deprecated; see [Targeting a group](#targeting-a-group).
 
@@ -420,6 +433,87 @@ curl -X POST https://group-service.example.com/xrpc/com.atproto.repo.deleteRecor
     "rkey": "3abc123"
   }'
 ```
+
+---
+
+### `POST /xrpc/app.certified.group.repo.applyWrites`
+
+Alias: `POST /xrpc/com.atproto.repo.applyWrites`
+
+Apply up to 200 creates, updates and deletes to the group's repository in one commit. Either every write succeeds or none does, so a multi-record change (for example a project with its first activity) cannot leave half its records behind.
+
+**Required role:** each write needs the same role as the matching single-record call, checked before anything is sent to the PDS. If any write is refused, the whole batch is refused with `403` and nothing is written.
+
+| Write                                                    | Operation              | Required role |
+| -------------------------------------------------------- | ---------------------- | ------------- |
+| `#create`                                                | `createRecord`         | member        |
+| `#create` of a group profile record (see `createRecord`) | `createRecord:profile` | admin         |
+| `#update` of a record you authored                       | `putOwnRecord`         | member        |
+| `#update` of any other record                            | `putAnyRecord`         | admin         |
+| `#update` of a group profile record                      | `putRecord:profile`    | admin         |
+| `#delete` of a record you authored                       | `deleteOwnRecord`      | member        |
+| `#delete` of any other record                            | `deleteAnyRecord`      | admin         |
+| `#delete` of a group profile record                      | `deleteRecord:profile` | admin         |
+
+An API key needs a matching `repo:<collection>?action=create|update|delete` scope for every write.
+
+A `#create` fails the batch if a record already exists at its key, and an `#update` fails it if no record exists. The PDS reports both as a server error, which reaches the caller as `502 UpstreamFailure` with nothing written. Use `#update` only for records that exist.
+
+A `502` can also mean the PDS could not be reached or its reply was lost. Then the batch may or may not have been written, so check the repository before retrying, especially creates without an `rkey`, which would otherwise be created twice.
+
+**Request body:**
+
+```json
+{
+  "repo": "did:plc:group123",
+  "writes": [
+    {
+      "$type": "app.certified.group.repo.applyWrites#create",
+      "collection": "org.hypercerts.claim.activity",
+      "value": { "$type": "org.hypercerts.claim.activity", "title": "Planting day" }
+    },
+    {
+      "$type": "app.certified.group.repo.applyWrites#update",
+      "collection": "org.hypercerts.claim.project",
+      "rkey": "3abc123",
+      "value": { "$type": "org.hypercerts.claim.project", "title": "Reforestation" }
+    }
+  ]
+}
+```
+
+On the `com.atproto.repo.applyWrites` alias, use the standard `$type` values (`com.atproto.repo.applyWrites#create` and so on). Optional `validate` (boolean) and `swapCommit` (CID) work as on the PDS.
+
+**Response (200):** the PDS response, with one result per write in order. On `app.certified.group.repo.applyWrites` each result's `$type` is in that lexicon (`app.certified.group.repo.applyWrites#createResult` and so on); on the `com.atproto.repo.applyWrites` alias it stays `com.atproto.repo.applyWrites#…`, as the PDS sends it.
+
+```json
+{
+  "commit": { "cid": "bafyrei...", "rev": "3kabc..." },
+  "results": [
+    {
+      "$type": "app.certified.group.repo.applyWrites#createResult",
+      "uri": "at://did:plc:group123/org.hypercerts.claim.activity/3kxyz",
+      "cid": "bafyrei..."
+    },
+    {
+      "$type": "app.certified.group.repo.applyWrites#updateResult",
+      "uri": "at://did:plc:group123/org.hypercerts.claim.project/3abc123",
+      "cid": "bafyrei..."
+    }
+  ]
+}
+```
+
+**Errors:**
+
+| Code | Name                   | Description                                                                                                                     |
+| ---- | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| 400  | InvalidRequest         | Empty batch, more than 200 writes, or a malformed write                                                                         |
+| 400  | InvalidSwap            | `swapCommit` check failed (stale CID); nothing written                                                                          |
+| 401  | AuthenticationRequired | Missing or invalid JWT                                                                                                          |
+| 401  | Unknown group          | `repo` names no registered group (or fails to resolve)                                                                          |
+| 403  | Forbidden              | The caller may not perform one of the writes; nothing written                                                                   |
+| 502  | UpstreamFailure        | The PDS refused the batch (for example a create at an existing key; nothing written), or could not be reached (outcome unknown) |
 
 ---
 
@@ -963,7 +1057,7 @@ Request body: `{ "repo": "did:plc:group123", "keyRef": "ab12cd34" }`. Response: 
 
 ## Cross-group queries
 
-These endpoints operate at the service level rather than on a single group. The JWT `aud` must be the **service DID** (not a group DID), and `lxm` must match the endpoint's NSID.
+These endpoints operate at the service level rather than on a single group. The JWT `aud` must be the **service DID** (not a group DID), and `lxm` must match the endpoint's NSID. As on group-scoped methods, `aud` may be the bare service DID (`did:web:<host>`) or carry the service-id fragment (`did:web:<host>#certified_group_service`); any other fragment is rejected.
 
 **Discovering the service DID:** The service DID is published at the `/.well-known/did.json` endpoint. Resolve it once and cache it for the lifetime of your session.
 
@@ -1092,28 +1186,30 @@ Entries are ordered newest first (`id DESC`). The `detail` field is a JSON objec
 
 Every audited operation produces one of the following `action` strings. Denied operations use the same action value with `"result": "denied"` and an additional `reason` field in `detail`.
 
-| Action                      | Trigger                                                           | `detail` fields                                     |
-| --------------------------- | ----------------------------------------------------------------- | --------------------------------------------------- |
-| `group.register`            | Group created via `app.certified.group.register`                  | `{ handle }`                                        |
-| `group.import`              | Existing account imported via `app.certified.group.import`        | `{ handle }`                                        |
-| `member.add`                | Member added via `member.add`                                     | `{ memberDid, role }`                               |
-| `member.remove`             | Member removed via `member.remove`                                | `{ memberDid }`                                     |
-| `role.set`                  | Role changed via `role.set`                                       | `{ memberDid, previousRole, newRole }`              |
-| `admin.setOwner`            | Owner reassigned via the admin `setOwner` endpoint                | `{ newOwner, previousOwner, addedAsMember, noop? }` |
-| `ownershipTransfer.propose` | Ownership transfer proposed via `ownershipTransfer.propose`       | `{ proposedOwner, expiresAt }`                      |
-| `ownershipTransfer.accept`  | Transfer accepted; ownership moved via `ownershipTransfer.accept` | `{ newOwner, previousOwner }`                       |
-| `ownershipTransfer.cancel`  | Pending transfer cancelled via `ownershipTransfer.cancel`         | `{ proposedOwner, proposedBy }`                     |
-| `ownershipTransfer.status`  | Non-party status probe denied                                     | `{ reason }`                                        |
-| `keys.create`               | API key created                                                   | `{ createdKeyRef, name, scopes }`                   |
-| `keys.delete`               | API key revoked                                                   | `{ revokedKeyRef }`                                 |
-| `keys.list`                 | Unauthorized key-list attempt                                     | `{ reason }`                                        |
-| `createRecord`              | Record created (via `createRecord` or `putRecord` for a new rkey) | `{ collection, rkey }`                              |
-| `putOwnRecord`              | Caller updated a record they authored                             | `{ collection, rkey }`                              |
-| `putAnyRecord`              | Updated another member's record or wrote at an untracked key      | `{ collection, rkey }`                              |
-| `putRecord:profile`         | Group profile updated (`app.bsky.actor.profile` rkey `self`)      | `{ collection, rkey }`                              |
-| `deleteOwnRecord`           | Caller deleted a record they authored                             | `{ collection, rkey }`                              |
-| `deleteAnyRecord`           | Caller deleted another member's record                            | `{ collection, rkey }`                              |
-| `uploadBlob`                | Blob uploaded via `uploadBlob`                                    | _(none)_                                            |
+| Action                      | Trigger                                                                                   | `detail` fields                                     |
+| --------------------------- | ----------------------------------------------------------------------------------------- | --------------------------------------------------- |
+| `group.register`            | Group created via `app.certified.group.register`                                          | `{ handle }`                                        |
+| `group.import`              | Existing account imported via `app.certified.group.import`                                | `{ handle }`                                        |
+| `member.add`                | Member added via `member.add`                                                             | `{ memberDid, role }`                               |
+| `member.remove`             | Member removed via `member.remove`                                                        | `{ memberDid }`                                     |
+| `role.set`                  | Role changed via `role.set`                                                               | `{ memberDid, previousRole, newRole }`              |
+| `admin.setOwner`            | Owner reassigned via the admin `setOwner` endpoint                                        | `{ newOwner, previousOwner, addedAsMember, noop? }` |
+| `ownershipTransfer.propose` | Ownership transfer proposed via `ownershipTransfer.propose`                               | `{ proposedOwner, expiresAt }`                      |
+| `ownershipTransfer.accept`  | Transfer accepted; ownership moved via `ownershipTransfer.accept`                         | `{ newOwner, previousOwner }`                       |
+| `ownershipTransfer.cancel`  | Pending transfer cancelled via `ownershipTransfer.cancel`                                 | `{ proposedOwner, proposedBy }`                     |
+| `ownershipTransfer.status`  | Non-party status probe denied                                                             | `{ reason }`                                        |
+| `keys.create`               | API key created                                                                           | `{ createdKeyRef, name, scopes }`                   |
+| `keys.delete`               | API key revoked                                                                           | `{ revokedKeyRef }`                                 |
+| `keys.list`                 | Unauthorized key-list attempt                                                             | `{ reason }`                                        |
+| `createRecord`              | Record created (via `createRecord` or `putRecord` for a new rkey)                         | `{ collection, rkey }`                              |
+| `putOwnRecord`              | Caller updated a record they authored                                                     | `{ collection, rkey }`                              |
+| `putAnyRecord`              | Updated another member's record or wrote at an untracked key                              | `{ collection, rkey }`                              |
+| `createRecord:profile`      | Group profile record created (see `createRecord`)                                         | `{ collection, rkey }`                              |
+| `putRecord:profile`         | Group profile record updated                                                              | `{ collection, rkey }`                              |
+| `deleteRecord:profile`      | Group profile record deleted                                                              | `{ collection, rkey }`                              |
+| `deleteOwnRecord`           | Caller deleted a record they authored, or a member's delete found the record already gone | `{ collection, rkey, alreadyDeleted? }`             |
+| `deleteAnyRecord`           | Caller deleted another member's record                                                    | `{ collection, rkey }`                              |
+| `uploadBlob`                | Blob uploaded via `uploadBlob`                                                            | _(none)_                                            |
 
 **Denied entries** include the same `detail` fields as permitted entries, plus a `reason` string explaining why the operation was denied:
 

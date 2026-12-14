@@ -5,6 +5,16 @@
     "main": {
       "type": "procedure",
       "description": "Propose transferring ownership of a group to another member. Owner-only. Ownership does not move until the proposed owner accepts (app.certified.group.ownershipTransfer.accept), which proves they still control their DID — that acceptance is the safety check. The proposed owner must already be a member: a policy choice (keeping outsider onboarding on member.add) and a fail-fast, not part of that safety guarantee. A group has at most one pending transfer at a time — a new proposal replaces any existing one. The proposal lapses if not accepted before it expires.",
+      "parameters": {
+        "type": "params",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "format": "at-identifier",
+            "description": "The handle or DID of the target group. Required for API-key requests, because the key is checked before the body is read; if the body also carries `repo`, it must name the same group. Optional for service-auth JWT requests; if sent, the JWT `aud` must be the service DID."
+          }
+        }
+      },
       "input": {
         "encoding": "application/json",
         "schema": {

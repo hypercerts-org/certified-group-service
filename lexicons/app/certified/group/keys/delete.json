@@ -5,6 +5,16 @@
     "main": {
       "type": "procedure",
       "description": "Revoke an API key by its keyRef. Members can revoke their own keys; owners can revoke any key in the group. JWT only; API keys cannot revoke keys. Soft-delete: the key is rejected on its next use.",
+      "parameters": {
+        "type": "params",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "format": "at-identifier",
+            "description": "The handle or DID of the target group. Optional for service-auth JWT requests; if sent, the JWT `aud` must be the service DID. API keys are not accepted by this method."
+          }
+        }
+      },
       "input": {
         "encoding": "application/json",
         "schema": {
