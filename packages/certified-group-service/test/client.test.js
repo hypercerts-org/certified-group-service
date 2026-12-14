@@ -45,13 +45,15 @@ test('every CGS-owned Lexicon under lexicons/app/ is at its NSID path', async ()
     )
   }
 
-  // Companion com.atproto.server.getServiceAuth is exported for minting service-auth JWTs,
-  // while deprecated com.atproto.repo.* proxy stubs must stay excluded.
+  // Companion Lexicons are exported: com.atproto.server.getServiceAuth for minting
+  // service-auth JWTs, com.atproto.repo.defs for the commitMeta that applyWrites
+  // references. The deprecated com.atproto.repo.* proxy procedures stay excluded.
   assert.equal(
     lookup(cgs, 'com.atproto.server.getServiceAuth')?.main?.nsid,
     'com.atproto.server.getServiceAuth',
   )
-  assert.equal('repo' in cgs.com.atproto, false)
+  assert.ok(lookup(cgs, 'com.atproto.repo.defs')?.commitMeta)
+  assert.deepEqual(Object.keys(cgs.com.atproto.repo), ['defs'])
 })
 
 test('com.atproto.server.getServiceAuth mints a service-auth token for a CGS method', async () => {

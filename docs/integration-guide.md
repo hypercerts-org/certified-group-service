@@ -40,12 +40,13 @@ Service proxying remains supported as an optional path. It is useful when you wa
 
 The group service uses **custom NSIDs** for record operations instead of the standard `com.atproto.repo.*`:
 
-| Operation       | NSID to use                             |
-| --------------- | --------------------------------------- |
-| Create a record | `app.certified.group.repo.createRecord` |
-| Update a record | `app.certified.group.repo.putRecord`    |
-| Delete a record | `app.certified.group.repo.deleteRecord` |
-| Upload a blob   | `app.certified.group.repo.uploadBlob`   |
+| Operation              | NSID to use                             |
+| ---------------------- | --------------------------------------- |
+| Create a record        | `app.certified.group.repo.createRecord` |
+| Update a record        | `app.certified.group.repo.putRecord`    |
+| Delete a record        | `app.certified.group.repo.deleteRecord` |
+| Several writes at once | `app.certified.group.repo.applyWrites`  |
+| Upload a blob          | `app.certified.group.repo.uploadBlob`   |
 
 **Why use the custom NSIDs?** When using service proxying, the user's PDS recognizes standard `com.atproto.repo.*` methods as local operations. Custom NSIDs such as `app.certified.group.repo.createRecord` make the PDS route the request to the group service instead. This distinction matters for the optional proxy path.
 
@@ -390,21 +391,23 @@ All write operations go through the group service, which enforces RBAC and logs 
 ### createRecord
 
 **NSID:** `app.certified.group.repo.createRecord`
-**Required role:** member
+**Required role:** member; admin for the group's profile records
 
-Creates a new record in the group's repository. Tracks the caller as author (used for delete permissions later).
+Creates a new record in the group's repository. Tracks the caller as author (used for edit and delete permissions later).
+
+The group's profile records are the records in `app.bsky.actor.profile`, `app.certified.actor.profile` and `app.certified.actor.organization`. Their lexicons allow only the key `self`; the rule applies at any key. Only admins may create, edit or delete them, whoever created them, and they get no author entry.
 
 ### putRecord
 
 **NSID:** `app.certified.group.repo.putRecord`
 **Required role:** depends on context
 
-| Scenario                                                         | Required role |
-| ---------------------------------------------------------------- | ------------- |
-| Creating new record (no existing author)                         | member        |
-| Updating a record you authored                                   | member        |
-| Updating another member's record                                 | admin         |
-| Editing the group profile (`app.bsky.actor.profile` rkey `self`) | admin         |
+| Scenario                                                                                                                              | Required role |
+| ------------------------------------------------------------------------------------------------------------------------------------- | ------------- |
+| Creating new record (no existing author)                                                                                              | member        |
+| Updating a record you authored                                                                                                        | member        |
+| Updating another member's record                                                                                                      | admin         |
+| Editing a group profile record (`app.bsky.actor.profile`, `app.certified.actor.profile`, `app.certified.actor.organization`, any key) | admin         |
 
 ```typescript
 // Edit the group profile (admin only)
@@ -428,7 +431,7 @@ await groupAgent.call(
 ### deleteRecord
 
 **NSID:** `app.certified.group.repo.deleteRecord`
-**Required role:** member (own records), admin (any record)
+**Required role:** member (own records), admin (any record, and the group's profile records)
 
 ```typescript
 await groupAgent.call(
@@ -442,6 +445,9 @@ await groupAgent.call(
   { encoding: 'application/json' },
 )
 ```
+
+Deleting a record that is already gone succeeds, as it does at the PDS, so you can
+retry a delete without reading the record back first.
 
 ## Managing members and roles
 
@@ -582,9 +588,10 @@ All error responses follow this shape:
 | ----------------------------------------------- | --------- | ------------- | ----------------------------------------------------------------- |
 | `app.certified.group.register`                  | procedure | service auth  | Register a new group (non-proxied call)                           |
 | `app.certified.group.import`                    | procedure | service auth  | Import an existing account as a group (direct)                    |
-| `app.certified.group.repo.createRecord`         | procedure | member        | Create a record                                                   |
+| `app.certified.group.repo.createRecord`         | procedure | member/admin  | Create a record                                                   |
 | `app.certified.group.repo.putRecord`            | procedure | member/admin  | Update or create a record                                         |
 | `app.certified.group.repo.deleteRecord`         | procedure | member/admin  | Delete a record                                                   |
+| `app.certified.group.repo.applyWrites`          | procedure | member/admin  | Apply several creates, updates and deletes atomically             |
 | `app.certified.group.repo.uploadBlob`           | procedure | member        | Upload a blob (5 MB by default; configurable via `MAX_BLOB_SIZE`) |
 | `app.certified.group.member.add`                | procedure | admin         | Add a member                                                      |
 | `app.certified.group.member.remove`             | procedure | admin/self    | Remove a member                                                   |
@@ -606,12 +613,12 @@ All error responses follow this shape:
 
 Roles are **per-group**, not global. A user can be an owner of one group, a member of another, and not part of a third. Every permission check is scoped to a single group — the one named by the request's `repo` field (legacy callers still name it via the JWT's `aud` claim; see [#27 migration](#migrating-from-the-legacy-aud-form-27)).
 
-| Role       | Can do (within that group)                                                                                   |
-| ---------- | ------------------------------------------------------------------------------------------------------------ |
-| _(anyone)_ | Read records (`getRecord`, `listRecords`) — reads go to the PDS, not the group service                       |
-| **member** | Create records, edit/delete own records, upload blobs, list members                                          |
-| **admin**  | Everything above + edit/delete any member's records, edit group profile, add/remove members, query audit log |
-| **owner**  | Everything above + change member/admin roles and initiate ownership transfer                                 |
+| Role       | Can do (within that group)                                                                                                               |
+| ---------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| _(anyone)_ | Read records (`getRecord`, `listRecords`) — reads go to the PDS, not the group service                                                   |
+| **member** | Create records, edit/delete own records, upload blobs, list members                                                                      |
+| **admin**  | Everything above + edit/delete any member's records, create/edit/delete the group's profile records, add/remove members, query audit log |
+| **owner**  | Everything above + change member/admin roles and initiate ownership transfer                                                             |
 
 Key constraints:
 
