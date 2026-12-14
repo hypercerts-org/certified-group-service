@@ -44,6 +44,8 @@ Group-scoped methods name their target group with an explicit `repo` field — a
 - **Query methods** (`member.list`, `audit.query`) and **raw-body / body-less methods** (`repo.uploadBlob`, `group.destroy`) read `repo` from the **querystring** (`?repo=<handle-or-did>`).
 - **JSON-body procedures** (`createRecord`, `putRecord`, `deleteRecord`, `member.add`, `member.remove`, `role.set`) read `repo` from the request **body**.
 
+The `app.certified.group.*` procedures that take `repo` in the body (except `admin.setOwner`, which uses operator Basic auth) also declare it as an optional querystring parameter in their lexicons, so clients generated from them (such as `@hypercerts-org/certified-group-service`) can pass it in the call options (`{ params: { repo } }`). API-key requests must send it there (see [Authenticating with an API key](#authenticating-with-an-api-key)). On a JWT call it is optional, but if sent the JWT `aud` must be the service DID. A nonempty querystring `repo` that is not a valid handle or DID, or a `repo` sent more than once, is rejected with `400 InvalidRequest` before authentication, on JWT and API-key calls alike. An empty `?repo=` counts as omitted: a JWT call proceeds as if it were absent, and an API-key call gets `401 Missing repo for API-key request`. The `com.atproto.repo.*` aliases of the record operations declare no params and are unchanged.
+
 `repo` is the group selector itself; the service enforces authorization per-group via RBAC (membership/role), so a caller can only act on groups they already hold a role in. A `repo` that names no registered group is rejected with `401 Unknown group`; a handle that does not resolve is rejected with `401 Could not resolve repo to a DID`. The `repo` value is **not** covered by the JWT signature — the service-auth JWT signs only `iss`/`aud`/`exp`/`lxm`/`jti`, matching standard atproto, which never signs the resource. See `docs/design/aud-deprecation.md` for the security rationale.
 
 Cross-group endpoints under `app.certified.groups.*` and the group-lifecycle methods `register` / `import` target the service itself (`aud` = service DID) and take no `repo`.
@@ -59,7 +61,7 @@ A transitional form remains accepted during the migration window: set the JWT `a
 | `repo` field       | absent                       | present             |
 | Deprecation header | `Deprecation: true` + `Link` | none                |
 
-`repo` and the service-DID `aud` change **together**: for a query, sending `repo` with `aud` = a group DID is rejected with `jwt audience does not match service did` — there is no half-migrated state. Responses on the legacy path carry RFC 8594 headers (`Deprecation: true` + a `Link`); no `Sunset` date is set yet.
+`repo` and the service-DID `aud` change **together**: for a query (or any call that sends a querystring `repo`), sending `repo` with `aud` = a group DID is rejected with `jwt audience does not match service did` — there is no half-migrated state. Responses on the legacy path carry RFC 8594 headers (`Deprecation: true` + a `Link`); no `Sunset` date is set yet.
 
 For the full migration walkthrough (per-method `repo` placement, direct vs proxied, detecting un-migrated calls) see [`aud-migration.md`](./aud-migration.md); for the design rationale see [`design/aud-deprecation.md`](./design/aud-deprecation.md).
 
@@ -225,7 +227,7 @@ Destroy is **lossy and irreversible.** The per-group database — the member ros
 
 These endpoints proxy requests to the group's backing PDS after authentication and authorization.
 
-Each record operation accepts both the standard AT Protocol NSID and a custom alias. For example, `com.atproto.repo.createRecord` and `app.certified.group.repo.createRecord` are interchangeable. The custom NSIDs are useful when the client's PDS needs an explicit lexicon to route via `atproto-proxy`.
+Each record operation accepts both the standard AT Protocol NSID and a custom alias. For example, `com.atproto.repo.createRecord` and `app.certified.group.repo.createRecord` are interchangeable, except that only the `app.certified.group.repo.*` NSIDs declare the optional querystring `repo` (see [Targeting a group](#targeting-a-group)); the `com.atproto.repo.*` aliases do not validate it against a lexicon, so a malformed value is not rejected with `400` there. The aliases still read it, though: an API-key call uses it to select the group, and a JWT call that sends it needs `aud` = the service DID. The custom NSIDs are useful when the client's PDS needs an explicit lexicon to route via `atproto-proxy`.
 
 ### `POST /xrpc/com.atproto.repo.createRecord`
 

@@ -47,8 +47,10 @@ server-side. Its location is fixed by atproto's method-kind convention:
   A query has no request body (an atproto `query` declares no `input` schema), so the
   querystring is the only place a stock SDK can put it.
 - **JSON-body procedures** (`createRecord`, `putRecord`, `deleteRecord`, `member.add`,
-  `member.remove`, `role.set`): in the request **body**. A typed SDK procedure call has
-  no way to add a querystring param, so the body is the only place.
+  `member.remove`, `role.set`): in the request **body**. A stock SDK's typed procedure
+  call (e.g. `@atproto/api`) has no way to add a querystring param, so the body is the
+  only place for it. Clients generated from the CGS lexicons can also pass it as an
+  optional querystring param; see [Migrate `repo` and `aud` together](#migrate-repo-and-aud-together).
 
 A `repo` that names no registered group is rejected with `401 Unknown group`; a handle
 that does not resolve, with `401 Could not resolve repo to a DID`.
@@ -65,9 +67,13 @@ but not the request body (auth runs before body parsing), so the rule differs by
   the group DID is rejected with `401 jwt audience does not match service did`. You
   cannot "add `repo` now, fix `aud` later" — change both at once.
 - **JSON-body procedures**: the body `repo` is invisible at auth time, so the verifier
-  decides purely on `aud`. Setting `aud` = the service DID takes the call off the legacy
-  path; the handler then reads the body `repo` as the group selector. (A token with
-  `aud` = group DID is treated as legacy regardless of a body `repo`.)
+  decides purely on `aud` — unless you also send the optional querystring `repo`
+  (declared on these procedures; required for API keys). Then it behaves as for queries:
+  `aud` must be the service DID, otherwise `401 jwt audience does not match service did`.
+  A legacy proxied client (`aud` = group DID) must not add `?repo=`. Setting `aud` = the
+  service DID takes the call off the legacy path; the handler then reads the body `repo`
+  as the group selector. (A token with `aud` = group DID is treated as legacy regardless
+  of a body `repo`.)
 
 In all cases, the reliable way off the deprecated path is to mint `aud` = the service
 DID (and, for queries, send `repo` in the same call — never one without the other).

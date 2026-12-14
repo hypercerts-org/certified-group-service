@@ -10,7 +10,7 @@ type $nsid = typeof $nsid;
 
 export { $nsid };
 
-export const $params = /*#__PURE__*/ l.params();
+export const $params = /*#__PURE__*/ l.params({"repo":/*#__PURE__*/ l.optional(/*#__PURE__*/ l.string({"format":"at-identifier"}))});
 
 export type $Params = l.InferOutput<typeof $params>;
 

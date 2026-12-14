@@ -29,15 +29,23 @@ const stubFetch = (body, onRequest) => async (input, init) => {
 const lookup = (root, nsid) =>
   nsid.split('.').reduce((node, part) => /** @type {any} */ (node)?.[part], root)
 
-test('every CGS-owned Lexicon under lexicons/app/ is at its NSID path', async () => {
+/** @returns {Promise<any[]>} every CGS-owned Lexicon document under lexicons/app/ */
+const readLexiconDocs = async () => {
   const entries = await readdir(cgsLexiconsRoot, { recursive: true, withFileTypes: true })
-  const files = entries
-    .filter((entry) => entry.isFile() && entry.name.endsWith('.json'))
-    .map((entry) => path.join(entry.parentPath, entry.name))
-  assert.ok(files.length > 0)
+  return Promise.all(
+    entries
+      .filter((entry) => entry.isFile() && entry.name.endsWith('.json'))
+      .map(async (entry) =>
+        JSON.parse(await readFile(path.join(entry.parentPath, entry.name), 'utf8')),
+      ),
+  )
+}
 
-  for (const file of files) {
-    const doc = JSON.parse(await readFile(file, 'utf8'))
+test('every CGS-owned Lexicon under lexicons/app/ is at its NSID path', async () => {
+  const docs = await readLexiconDocs()
+  assert.ok(docs.length > 0)
+
+  for (const doc of docs) {
     assert.equal(
       lookup(cgs, doc.id)?.main?.nsid,
       doc.id,
@@ -54,6 +62,22 @@ test('every CGS-owned Lexicon under lexicons/app/ is at its NSID path', async ()
   )
   assert.ok(lookup(cgs, 'com.atproto.repo.defs')?.commitMeta)
   assert.deepEqual(Object.keys(cgs.com.atproto.repo), ['defs'])
+})
+
+test('group-scoped procedures that take `repo` in the body also declare it as a querystring param', async () => {
+  // An API key is checked before the request body is read, so it can only name the
+  // group on the querystring. A procedure without the declared param gives generated
+  // clients no typed, validated way to send it. admin.setOwner is exempt: it uses
+  // operator Basic auth, which never reads the querystring.
+  const exempt = new Set(['app.certified.group.admin.setOwner'])
+  const missing = (await readLexiconDocs())
+    .filter(({ id, defs: { main } }) => main.type === 'procedure' && !exempt.has(id))
+    .filter(
+      ({ defs: { main } }) =>
+        main.input?.schema?.properties?.repo && !main.parameters?.properties?.repo,
+    )
+    .map(({ id }) => id)
+  assert.deepEqual(missing, [])
 })
 
 test('com.atproto.server.getServiceAuth mints a service-auth token for a CGS method', async () => {
