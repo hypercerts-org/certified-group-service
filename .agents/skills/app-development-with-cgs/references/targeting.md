@@ -27,7 +27,8 @@ mix is _rejected_, not downgraded.
   later".
 - **JSON-body procedures:** body `repo` is invisible at auth; the verifier decides
   on `aud` alone. `aud` = service DID → supported. Group-DID `aud` is legacy
-  regardless of any body `repo`.
+  regardless of any body `repo`. Exception: if you also send the optional querystring
+  `repo`, `aud` must be the service DID, as for queries.
 
 Setting `aud`:
 

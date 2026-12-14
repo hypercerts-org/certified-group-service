@@ -5,6 +5,16 @@
     "main": {
       "type": "procedure",
       "description": "Accept a pending ownership transfer, becoming the group's owner. Callable only by the DID named as the proposed new owner in the pending proposal — the authenticated request proves they still control that DID. On success the previous owner is demoted to admin, the caller is promoted to owner atomically, and the pending proposal is cleared.",
+      "parameters": {
+        "type": "params",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "format": "at-identifier",
+            "description": "The handle or DID of the target group. Optional for service-auth JWT requests; if sent, the JWT `aud` must be the service DID. API keys are not accepted by this method."
+          }
+        }
+      },
       "input": {
         "encoding": "application/json",
         "schema": {

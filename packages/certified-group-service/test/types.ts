@@ -72,3 +72,15 @@ export const missingServiceAuthAud = () =>
   pds.call(com.atproto.server.getServiceAuth, {
     lxm: app.certified.groups.membership.list.main.nsid,
   })
+
+export const unknownProcedureParam = () =>
+  cgs.call(
+    app.certified.group.repo.createRecord,
+    {
+      repo: groupDid,
+      collection: 'app.certified.actor.profile',
+      record: { $type: 'app.certified.actor.profile', displayName: 'Example' },
+    },
+    // @ts-expect-error createRecord declares only `repo` as a querystring param
+    { params: { nope: 1 } },
+  )
