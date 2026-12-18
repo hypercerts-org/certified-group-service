@@ -754,7 +754,7 @@ packages:
     resolution: {integrity: sha512-q+310vW8zmymYHALr1da4HyXUQ0zgiIwIicEfotYPWGN0OJVEN/58IJ3A4GBYcEq3LGAZqKb+ugvP0GNB9CEAA==}
 
   hypercerts-api-endpoints@https://codeload.github.com/hypercerts-org/api/tar.gz/6237dfe5a02dac6175bc89221ac324e9e3dfb50f#path:/docs:
-    resolution: {gitHosted: true, integrity: sha512-7HjBEeZRUwyWVRSpJ5uKF8lDCbjNRNnNpBDOwMMYyXTbWnzNv7x6odo57zIHDJC15zmjfn3oFD/clR4uysd7Jw==, tarball: https://codeload.github.com/hypercerts-org/api/tar.gz/6237dfe5a02dac6175bc89221ac324e9e3dfb50f}
+    resolution: {gitHosted: true, integrity: sha512-7HjBEeZRUwyWVRSpJ5uKF8lDCbjNRNnNpBDOwMMYyXTbWnzNv7x6odo57zIHDJC15zmjfn3oFD/clR4uysd7Jw==, path: /docs, tarball: https://codeload.github.com/hypercerts-org/api/tar.gz/6237dfe5a02dac6175bc89221ac324e9e3dfb50f}
     version: 0.0.0
 
   is-absolute-url@4.0.1:

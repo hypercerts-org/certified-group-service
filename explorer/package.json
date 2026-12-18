@@ -2,7 +2,7 @@
   "name": "cgs-endpoints",
   "private": true,
   "type": "module",
-  "packageManager": "pnpm@11.3.0",
+  "packageManager": "pnpm@11.29.1",
   "scripts": {
     "build": "node generate.mjs && vite build",
     "preview": "vite preview --host 127.0.0.1",

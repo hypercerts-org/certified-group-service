@@ -1,7 +1,7 @@
 # CGS endpoint explorer
 
 Build the static site from this checkout. From the repository root, using the
-same Node and pnpm versions as the service:
+service's Node version and pnpm with package-manager version switching enabled:
 
 ```sh
 pnpm install --frozen-lockfile
@@ -15,8 +15,10 @@ pnpm preview
 
 The explorer has a separate lockfile, like the demo. It uses the API repository's
 `docs` directory at a pinned commit for OpenAPI conversion, typed calls, Scalar
-and brand assets. To upgrade, change the commit in `package.json`, run `pnpm
-install` here and commit the updated lockfile too. No package release is needed.
+and brand assets. The explorer pins a newer pnpm to [preserve that subdirectory
+on cold installs](https://github.com/pnpm/pnpm/pull/12344). To upgrade the
+explorer, change the commit in `package.json`, run `pnpm install` here and
+commit the updated lockfile too. No package release is needed.
 
 `generate.mjs` reads the service Lexicons and adds CGS-specific permissions and
 usage notes. `samples.mjs` supplies illustrative request data. Add a policy
