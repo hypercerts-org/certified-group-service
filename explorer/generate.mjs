@@ -231,4 +231,5 @@ for (const {
     }
   }
 }
+spec['x-hypercerts-bindings-version'] = bindingVersion
 writeFileSync('openapi.json', JSON.stringify(spec, null, 2) + '\n')
