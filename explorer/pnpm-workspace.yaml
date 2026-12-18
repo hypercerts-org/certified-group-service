@@ -1,0 +1,6 @@
+packages:
+  - .
+
+allowBuilds:
+  vue-demi: false
+  core-js: false

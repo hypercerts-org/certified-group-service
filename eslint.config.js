@@ -14,6 +14,8 @@ export default tseslint.config(
       // demo/ is a standalone Vite + BFF subproject with its own
       // package.json and tsconfig; it is not linted by the root config.
       'demo/',
+      // Separate static explorer, built and checked by the client-package job.
+      'explorer/',
       // Publishable workspace packages under packages/ commit generated
       // sources (e.g. @hypercerts-org/certified-group-service's src/) that
       // must not be edited by hand; their scripts and tests are linted below.
