@@ -108,8 +108,14 @@ jobs:
           node-version: 24
       - name: Deploy tested reference to Vercel
         env:
+          # Link by ID: resolving --scope by name requires user access the project token lacks.
+          VERCEL_ORG_ID: team_oP8QBAJHALubHa9xnME7lbYw
+          VERCEL_PROJECT_ID: prj_eV7DOwPggebIvi20Uv9xwwKj535r
           VERCEL_TOKEN: ${{ secrets.CGS_REFERENCE_VERCEL_TOKEN }}
         run: |
           : "${VERCEL_TOKEN:?Set CGS_REFERENCE_VERCEL_TOKEN in the cgs-reference environment}"
-          npx --yes vercel@68.6.0 deploy dist --prod --yes --non-interactive \
-            --project cgs-endpoints --scope hypercerts-foundation --token "$VERCEL_TOKEN"
+          npx --yes vercel@68.6.0 deploy dist --prod --yes --non-interactive --token "$VERCEL_TOKEN"
+      - name: Check the published contract on the public domain
+        run: |
+          curl --fail --silent --show-error --retry 3 https://endpoints.cgs.hypercerts.dev/openapi.json -o "$RUNNER_TEMP/openapi.json"
+          cmp dist/openapi.json "$RUNNER_TEMP/openapi.json"
