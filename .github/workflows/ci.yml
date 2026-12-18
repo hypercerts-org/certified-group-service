@@ -79,3 +79,37 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm client:check
       - run: pnpm client:check:package
+      - run: pnpm install --frozen-lockfile
+        working-directory: explorer
+      - run: pnpm build
+        working-directory: explorer
+      - run: pnpm test
+        working-directory: explorer
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: github.event_name == 'push' && github.ref == 'refs/heads/production'
+        with:
+          name: cgs-endpoints
+          path: explorer/dist
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-reference:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/production'
+    needs: [format, lint, typecheck, test, client-package]
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    environment: cgs-reference
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: cgs-endpoints
+          path: dist
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - name: Deploy tested reference to Vercel
+        env:
+          VERCEL_TOKEN: ${{ secrets.CGS_REFERENCE_VERCEL_TOKEN }}
+        run: |
+          : "${VERCEL_TOKEN:?Set CGS_REFERENCE_VERCEL_TOKEN in the cgs-reference environment}"
+          npx --yes vercel@68.6.0 deploy dist --prod --yes --non-interactive \
+            --project cgs-endpoints --scope hypercerts-foundation --token "$VERCEL_TOKEN"

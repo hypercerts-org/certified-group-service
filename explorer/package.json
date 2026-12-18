@@ -1,0 +1,15 @@
+{
+  "name": "cgs-endpoints",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@11.3.0",
+  "scripts": {
+    "build": "node generate.mjs && vite build",
+    "preview": "vite preview --host 127.0.0.1",
+    "test": "node --import tsx --test check.mjs"
+  },
+  "devDependencies": {
+    "explorer": "github:hypercerts-org/api#6237dfe5a02dac6175bc89221ac324e9e3dfb50f&path:/docs",
+    "vite": "8.3.8"
+  }
+}
