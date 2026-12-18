@@ -1,0 +1,39 @@
+name: Publish release contract
+
+on:
+  release:
+    types: [published]
+
+permissions: {}
+
+jobs:
+  contract:
+    if: startsWith(github.event.release.tag_name, 'group-service@') || startsWith(github.event.release.tag_name, '@hypercerts-org/certified-group-service@')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+        with:
+          package_json_file: explorer/package.json
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: Generate the contract at the release tag
+        working-directory: explorer
+        run: |
+          pnpm install --frozen-lockfile
+          node generate.mjs
+      - name: Compile the examples against the published bindings
+        run: node explorer/node_modules/explorer/scripts/check-published.mjs explorer/openapi.json package.json packages/certified-group-service/package.json "$TAG"
+      - name: Attach the checked snapshot without overwriting a previous asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" explorer/openapi.json

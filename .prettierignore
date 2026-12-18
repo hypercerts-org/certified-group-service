@@ -7,6 +7,9 @@ pnpm-lock.yaml
 .claude/worktrees/
 data/
 demo/
+explorer/dist/
+explorer/openapi.json
+explorer/pnpm-lock.yaml
 tmp/
 # Gherkin feature files — prettier has no .feature parser
 *.feature
