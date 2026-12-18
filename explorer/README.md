@@ -40,3 +40,9 @@ After checks pass on `production`, CI deploys only the tested static artifact
 to the `cgs-endpoints` Vercel project. Set `CGS_REFERENCE_VERCEL_TOKEN` in
 the production-branch-only `cgs-reference` GitHub environment. Re-run the
 deployment job to retry a failed publication while the artifact is available.
+
+The release bot's service and bindings GitHub Releases also trigger
+`reference.yml`. It generates the contract at the release tag, checks every
+example in a temporary project against the exact published npm bindings, then
+attaches `openapi.json` to the release. Retry a failed check if npm is still
+propagating. This does not change the live site or deploy the service.

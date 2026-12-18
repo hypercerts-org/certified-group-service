@@ -9,8 +9,8 @@ importers:
   .:
     devDependencies:
       explorer:
-        specifier: github:hypercerts-org/api#6237dfe5a02dac6175bc89221ac324e9e3dfb50f&path:/docs
-        version: hypercerts-api-endpoints@https://codeload.github.com/hypercerts-org/api/tar.gz/6237dfe5a02dac6175bc89221ac324e9e3dfb50f#path:/docs(@oxc-project/types@0.156.0)(lightningcss@1.33.0)(rolldown@1.2.19)(tailwindcss@4.3.5)(vite@8.3.8(yaml@2.9.1))(zod@4.6.7)
+        specifier: github:hypercerts-org/api#c9372a5af84c0824923f17770f0f67ff5ca4fc9c&path:/docs
+        version: hypercerts-api-endpoints@https://codeload.github.com/hypercerts-org/api/tar.gz/c9372a5af84c0824923f17770f0f67ff5ca4fc9c#path:/docs(@oxc-project/types@0.156.0)(lightningcss@1.33.0)(rolldown@1.2.19)(tailwindcss@4.3.5)(vite@8.3.8(yaml@2.9.1))(zod@4.6.7)
       vite:
         specifier: 8.3.8
         version: 8.3.8(yaml@2.9.1)
@@ -753,8 +753,8 @@ packages:
   html-whitespace-sensitive-tag-names@3.0.1:
     resolution: {integrity: sha512-q+310vW8zmymYHALr1da4HyXUQ0zgiIwIicEfotYPWGN0OJVEN/58IJ3A4GBYcEq3LGAZqKb+ugvP0GNB9CEAA==}
 
-  hypercerts-api-endpoints@https://codeload.github.com/hypercerts-org/api/tar.gz/6237dfe5a02dac6175bc89221ac324e9e3dfb50f#path:/docs:
-    resolution: {gitHosted: true, integrity: sha512-7HjBEeZRUwyWVRSpJ5uKF8lDCbjNRNnNpBDOwMMYyXTbWnzNv7x6odo57zIHDJC15zmjfn3oFD/clR4uysd7Jw==, path: /docs, tarball: https://codeload.github.com/hypercerts-org/api/tar.gz/6237dfe5a02dac6175bc89221ac324e9e3dfb50f}
+  hypercerts-api-endpoints@https://codeload.github.com/hypercerts-org/api/tar.gz/c9372a5af84c0824923f17770f0f67ff5ca4fc9c#path:/docs:
+    resolution: {gitHosted: true, integrity: sha512-Cx4ZJhuGvMRJ5eSYQk9u02eDJ3aQG3jz+OjMrGEWmwIqPpEV3wNNtdoxXRlFm3nx0xD2os2xY5oWeJqjFYA2GQ==, path: /docs, tarball: https://codeload.github.com/hypercerts-org/api/tar.gz/c9372a5af84c0824923f17770f0f67ff5ca4fc9c}
     version: 0.0.0
 
   is-absolute-url@4.0.1:
@@ -2505,7 +2505,7 @@ snapshots:
 
   html-whitespace-sensitive-tag-names@3.0.1: {}
 
-  hypercerts-api-endpoints@https://codeload.github.com/hypercerts-org/api/tar.gz/6237dfe5a02dac6175bc89221ac324e9e3dfb50f#path:/docs(@oxc-project/types@0.156.0)(lightningcss@1.33.0)(rolldown@1.2.19)(tailwindcss@4.3.5)(vite@8.3.8(yaml@2.9.1))(zod@4.6.7):
+  hypercerts-api-endpoints@https://codeload.github.com/hypercerts-org/api/tar.gz/c9372a5af84c0824923f17770f0f67ff5ca4fc9c#path:/docs(@oxc-project/types@0.156.0)(lightningcss@1.33.0)(rolldown@1.2.19)(tailwindcss@4.3.5)(vite@8.3.8(yaml@2.9.1))(zod@4.6.7):
     dependencies:
       '@hypercerts-org/ui-react': 0.2.0(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@scalar/api-reference-react': 0.9.106(@oxc-project/types@0.156.0)(lightningcss@1.33.0)(react@19.3.1)(rolldown@1.2.19)(tailwindcss@4.3.5)(vite@8.3.8(yaml@2.9.1))(zod@4.6.7)

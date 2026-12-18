@@ -9,7 +9,7 @@
     "test": "node --import tsx --test check.mjs"
   },
   "devDependencies": {
-    "explorer": "github:hypercerts-org/api#6237dfe5a02dac6175bc89221ac324e9e3dfb50f&path:/docs",
+    "explorer": "github:hypercerts-org/api#c9372a5af84c0824923f17770f0f67ff5ca4fc9c&path:/docs",
     "vite": "8.3.8"
   }
 }
